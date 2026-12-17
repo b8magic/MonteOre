@@ -256,7 +256,7 @@ private struct ActiveDuration: View {
             .monospacedDigit()
             .multilineTextAlignment(.trailing)
             .lineLimit(1)
-            .minimumScaleFactor(0.52)
+            .minimumScaleFactor(0.4)
     }
 }
 
@@ -362,6 +362,10 @@ private struct Details: View {
 
 @main
 struct MonteOreLive: Widget {
+    // Due spazi uguali tengono il simbolo e le cifre fuori dal ritaglio centrale
+    // anche durante la prima apertura, prima che l'isola si espanda.
+    private let compactWidth: CGFloat = 56
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: MonteOreAttributes.self) { context in
             let timer = context.state
@@ -399,11 +403,13 @@ struct MonteOreLive: Widget {
                     Details(timer: timer, stale: context.isStale, light: light, island: true)
                 }
             } compactLeading: {
-                PeakWatch(light: light).frame(width: 27, height: 22).padding(.leading, 2)
+                PeakWatch(light: light).frame(width: 27, height: 22)
+                    .frame(width: compactWidth, height: 24)
             } compactTrailing: {
                 ActiveDuration(timer: timer)
                     .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .frame(width: 58)
+                    .frame(width: 46)
+                    .frame(width: compactWidth, height: 24, alignment: .trailing)
                     .foregroundStyle(Color.sunshine)
             } minimal: {
                 PeakWatch(light: light).frame(width: 22, height: 18)
