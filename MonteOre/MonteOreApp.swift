@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import ActivityKit
+import AppIntents
+import WidgetKit
 
 // MARK: - Color Extensions
 extension Color {
@@ -62,11 +65,13 @@ extension UIColor {
 // MARK: - Data Models
 struct NoteRow: Identifiable, Codable, Equatable {
     var id = UUID()
-    var giorno: String
-    var orari: String
+    var giorno: String { didSet { if giorno != oldValue { timerStartedAt = nil } } }
+    var orari: String { didSet { if orari != oldValue { timerStartedAt = nil } } }
     var note: String = ""
+    // I secondi distinguono due partenze nello stesso minuto. Il registro resta in HH:mm.
+    var timerStartedAt: Date?
 
-    enum CodingKeys: String, CodingKey { case id, giorno, orari, note }
+    enum CodingKeys: String, CodingKey { case id, giorno, orari, note, timerStartedAt }
 
     init(giorno: String, orari: String, note: String = "") {
         self.giorno = giorno; self.orari = orari; self.note = note
@@ -77,28 +82,61 @@ struct NoteRow: Identifiable, Codable, Equatable {
         giorno = try c.decode(String.self, forKey: .giorno)
         orari  = try c.decode(String.self, forKey: .orari)
         note   = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        timerStartedAt = try c.decodeIfPresent(Date.self, forKey: .timerStartedAt)
+    }
+
+    var segments: [TimeSegment] {
+        orari.split(whereSeparator: \.isWhitespace).enumerated().compactMap {
+            TimeSegment(token: $0.element, position: $0.offset)
+        }
     }
 
     var totalMinutes: Int {
-        orari.split(separator: " ").reduce(0) { sum, seg in
-            let parts = seg.split(separator: "-")
-            guard parts.count == 2,
-                  let s = minutes(from: String(parts[0])),
-                  let e = minutes(from: String(parts[1])) else {
-                return sum
-            }
-            return addingMinutes(sum, max(0, e - s))
-        }
+        segments.reduce(0) { addingMinutes($0, $1.duration) }
     }
     var totalTimeString: String {
         minutesString(totalMinutes)
     }
-    private func minutes(from str: String) -> Int? {
-        let p = str.split(separator: ":")
+}
+
+struct TimeSegment: Equatable {
+    let position: Int
+    let start: Int
+    let end: Int?
+    var duration: Int { max(0, (end ?? start) - start) }
+
+    init?(token: Substring, position: Int) {
+        let parts = token.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2, let start = Self.minutes(parts[0]) else { return nil }
+        self.start = start
+        self.position = position
+        if parts[1].isEmpty {
+            // Un orario aperto deve essere un istante del giorno, non un termine esteso.
+            guard start < 1440, let m = parts[0].split(separator: ":").last,
+                  let minute = Int(m), minute < 60 else { return nil }
+            end = nil
+        } else {
+            guard let stop = Self.minutes(parts[1]) else { return nil }
+            end = stop
+        }
+    }
+
+    private static func minutes(_ str: Substring) -> Int? {
+        let p = str.split(separator: ":", omittingEmptySubsequences: false)
         guard p.count == 2,
               let h = Int(p[0]), let m = Int(p[1]),
               h >= 0, m >= 0, h <= (Int.max - m) / 60 else { return nil }
         return h*60 + m
+    }
+
+    static func clock(_ value: Int) -> String {
+        let hours = value / 60
+        return (hours < 10 ? "0" : "") + String(hours) + String(format: ":%02d", value % 60)
+    }
+
+    static func display(_ value: Int) -> String {
+        let days = value / 1440
+        return clock(value % 1440) + (days == 0 ? "" : " (+\(days))")
     }
 }
 
@@ -116,6 +154,8 @@ struct ProjectLabel: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
     var color: String
+    var weeklyGoalMinutes: Int?
+    var monthlyGoalMinutes: Int?
 
     // Il pallino mantiene la tinta scelta. Il testo deve restare leggibile anche in modalità scura.
     var titleColor: Color {
@@ -246,6 +286,188 @@ struct Project: Identifiable, Codable, Equatable {
     }
 }
 
+// MARK: - Intervalli del registro
+
+struct WorkInterval: Identifiable, Equatable {
+    let projectID: UUID
+    let projectName: String
+    let labelID: UUID?
+    let rowID: UUID
+    let day: Date
+    let segment: TimeSegment
+    let startedAt: Date?
+
+    // Anche dopo un riavvio un pulsante rimasto sullo schermo deve riferirsi
+    // allo stesso intervallo, non al progetto selezionato o all'ultimo timer.
+    var id: String {
+        let timestamp = (startedAt ?? day).timeIntervalSinceReferenceDate.bitPattern
+        return "\(projectID)/\(rowID)/\(segment.position)/\(segment.start)/\(timestamp)"
+    }
+
+    init(project: Project, row: NoteRow, day: Date, segment: TimeSegment) {
+        projectID = project.id
+        projectName = project.name
+        labelID = project.labelID
+        rowID = row.id
+        self.day = day
+        self.segment = segment
+        let cal = NoteDay.calendar
+        if segment.end != nil {
+            startedAt = nil
+        } else if let stamp = row.timerStartedAt, cal.isDate(stamp, inSameDayAs: day),
+                  cal.component(.hour, from: stamp) * 60 + cal.component(.minute, from: stamp) == segment.start,
+                  row.orari.split(whereSeparator: \.isWhitespace).count == segment.position + 1 {
+            startedAt = stamp
+        } else {
+            let date = cal.date(bySettingHour: segment.start / 60, minute: segment.start % 60,
+                                second: 0, of: day, matchingPolicy: .strict)
+            startedAt = date.flatMap { cal.isDate($0, inSameDayAs: day) ? $0 : nil }
+        }
+    }
+
+    func isActive(at now: Date) -> Bool {
+        guard let startedAt else { return false }
+        return startedAt <= now
+    }
+
+    // Come le note, usiamo minuti civili. Un termine alle 01:29 del
+    // giorno dopo va scritto 25:29, anche al cambio di mese o di anno.
+    func endMinute(at now: Date) -> Int {
+        let cal = NoteDay.calendar
+        let days = cal.dateComponents([.day], from: day, to: cal.startOfDay(for: now)).day ?? 0
+        return days * 1440 + cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
+    }
+
+    func elapsed(at now: Date) -> Int {
+        max(0, endMinute(at: now) - segment.start)
+    }
+
+    // La soglia segue il cronometro (secondi reali); gli orari in nota restano civili.
+    var confirmationDate: Date? {
+        startedAt?.addingTimeInterval(86400)
+    }
+
+    func needsConfirmation(at now: Date) -> Bool {
+        confirmationDate.map { now >= $0 } ?? false
+    }
+
+    func isOvernight(at now: Date) -> Bool {
+        day < NoteDay.calendar.startOfDay(for: now)
+    }
+
+    static func open(in projects: [Project]) -> [WorkInterval] {
+        var result: [WorkInterval] = []
+        for project in projects {
+            for row in project.noteRows where !row.orari.isEmpty {
+                // Non scomporre tutte le righe chiuse dell'archivio a ogni pressione.
+                let hasOpen = row.orari.hasSuffix("-") || (row.orari.contains(where: \.isWhitespace)
+                    && row.orari.split(whereSeparator: \.isWhitespace).contains { $0.last == "-" })
+                guard hasOpen, let day = row.date else { continue }
+                for segment in row.segments where segment.end == nil {
+                    result.append(WorkInterval(project: project, row: row, day: day, segment: segment))
+                }
+            }
+        }
+        return result.sorted {
+            if $0.startedAt != $1.startedAt { return ($0.startedAt ?? .distantPast) > ($1.startedAt ?? .distantPast) }
+            return $0.id < $1.id
+        }
+    }
+}
+
+struct DayReport {
+    struct Entry: Identifiable {
+        let interval: WorkInterval
+        var gapBefore: Int = 0
+        var overlaps = false
+        var id: String { interval.id }
+    }
+
+    private(set) var entries: [Entry] = []
+    private(set) var registered = 0
+    private(set) var covered = 0
+    private(set) var provisional = 0
+    private(set) var hasOpenIntervals = false
+
+    init(_ intervals: [WorkInterval], now: Date) {
+        let sorted = intervals.filter { $0.segment.end != nil || $0.isActive(at: now) }.sorted {
+            if $0.segment.start != $1.segment.start { return $0.segment.start < $1.segment.start }
+            return $0.id < $1.id
+        }
+        // Due frontiere: i timer aperti segnalano buchi e sovrapposizioni,
+        // ma non possono aumentare né ridurre il tempo già confermato.
+        var closedUntil = 0
+        var visibleUntil = 0
+        var furthest: Int?
+        for item in sorted {
+            let start = item.segment.start
+            let end = item.segment.end ?? item.endMinute(at: now)
+            let live = item.segment.end == nil
+            if !live {
+                registered = addingMinutes(registered, item.segment.duration)
+                covered = addingMinutes(covered, max(0, end - max(closedUntil, start)))
+                if end > start { closedUntil = max(closedUntil, end) }
+            } else {
+                hasOpenIntervals = true
+                provisional = addingMinutes(provisional, item.elapsed(at: now))
+            }
+            var entry = Entry(interval: item)
+            if let previous = furthest {
+                // Un timer ancora aperto comprende l'istante corrente, anche
+                // quando un secondo timer è partito nello stesso minuto.
+                let touchingLive = start == visibleUntil && entries[previous].interval.segment.end == nil
+                if (start < visibleUntil || touchingLive) && (live || end > start) {
+                    entry.overlaps = true
+                    entries[previous].overlaps = true
+                } else if start > visibleUntil {
+                    entry.gapBefore = start - visibleUntil
+                }
+            }
+            if furthest == nil || end > visibleUntil || start > visibleUntil || (live && end == visibleUntil) {
+                furthest = entries.count
+                visibleUntil = max(start, end)
+            }
+            entries.append(entry)
+        }
+    }
+}
+
+enum GoalPeriod: String, CaseIterable {
+    case week = "Settimana"
+    case month = "Mese"
+
+    func dates(containing date: Date) -> ClosedRange<Date> {
+        var cal = NoteDay.calendar
+        cal.firstWeekday = 2
+        cal.minimumDaysInFirstWeek = 4
+        let component: Calendar.Component = self == .week ? .weekOfYear : .month
+        guard let span = cal.dateInterval(of: component, for: date),
+              let last = cal.date(byAdding: .day, value: -1, to: span.end) else { return date...date }
+        return span.start...last
+    }
+
+    func goal(_ label: ProjectLabel) -> Int? {
+        self == .week ? label.weeklyGoalMinutes : label.monthlyGoalMinutes
+    }
+}
+
+struct GoalProgress {
+    let confirmed: Int
+    let goal: Int
+    var ratio: Double { Double(confirmed) / Double(max(1, goal)) }
+    var percent: String {
+        // Arrotonda al punto più vicino, ma non anticipare il traguardo.
+        let value = (Double(confirmed) * 100 / Double(max(1, goal))).rounded()
+        if confirmed > goal && value == 100 { return ">100%" }
+        return String(format: "%.0f%%", confirmed < goal ? min(99, value) : value)
+    }
+    var difference: String {
+        if confirmed == goal { return "Obiettivo raggiunto" }
+        if confirmed > goal { return "Obiettivo superato di " + minutesString(confirmed - goal) }
+        return "Mancano " + minutesString(goal - confirmed)
+    }
+}
+
 // MARK: - Conteggio ore
 
 struct HoursIndex {
@@ -260,6 +482,8 @@ struct HoursIndex {
     }
 
     private var days: [Date: [UUID?: Int]] = [:]
+    private var intervals: [Date: [WorkInterval]] = [:]
+    private var open: [WorkInterval] = []
     private(set) var issues: [Issue] = []
 
     init(projects: [Project]) {
@@ -270,11 +494,28 @@ struct HoursIndex {
                     issues.append(Issue(projectID: project.id, rowID: row.id, projectName: project.name,
                                         rowNumber: index + 1, rawDate: row.giorno, reason: reason))
                 case .success(let day):
-                    let current = days[day]?[project.labelID] ?? 0
-                    days[day, default: [:]][project.labelID] = addingMinutes(current, row.totalMinutes)
+                    for segment in row.segments {
+                        let item = WorkInterval(project: project, row: row, day: day, segment: segment)
+                        intervals[day, default: []].append(item)
+                        if segment.end == nil { open.append(item) }
+                        let current = days[day]?[project.labelID] ?? 0
+                        days[day, default: [:]][project.labelID] = addingMinutes(current, segment.duration)
+                    }
                 }
             }
         }
+    }
+
+    func report(for date: Date, now: Date) -> DayReport {
+        DayReport(intervals[NoteDay.calendar.startOfDay(for: date)] ?? [], now: now)
+    }
+
+    func pending(in period: ClosedRange<Date>, now: Date) -> [UUID?: Int] {
+        var result: [UUID?: Int] = [:]
+        for item in open where period.contains(item.day) && item.isActive(at: now) {
+            result[item.labelID] = addingMinutes(result[item.labelID] ?? 0, item.elapsed(at: now))
+        }
+        return result
     }
 
     func totals(from: Date, to: Date) -> [UUID?: Int] {
@@ -306,6 +547,9 @@ struct ProjectPreferences: Codable, Equatable {
     var collapsedCurrentLabelIDs: Set<UUID> = []
     var collapsedBackupLabelIDs: Set<UUID> = []
     var cycleIncludesCollapsedLabels = true
+    // Campo assente nell'indice 4.6 e nei relativi backup.
+    var lockScreenTimers: Bool?
+    var showsLiveTimers: Bool { lockScreenTimers ?? true }
 
     init() {}
 
@@ -347,6 +591,7 @@ struct ProjectLibrary: Codable, Equatable {
         case pastMonthsVisible, selectedBackupYears, visibleBackupLabelIDs, visibleCurrentLabelIDs
         case hiddenBackupLabelIDs, hiddenCurrentLabelIDs
         case collapsedCurrentLabelIDs, collapsedBackupLabelIDs, cycleIncludesCollapsedLabels
+        case lockScreenTimers
     }
 
     init(from decoder: Decoder) throws {
@@ -368,6 +613,7 @@ struct ProjectLibrary: Codable, Equatable {
         preferences.collapsedCurrentLabelIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .collapsedCurrentLabelIDs) ?? []
         preferences.collapsedBackupLabelIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .collapsedBackupLabelIDs) ?? []
         preferences.cycleIncludesCollapsedLabels = try c.decodeIfPresent(Bool.self, forKey: .cycleIncludesCollapsedLabels) ?? true
+        preferences.lockScreenTimers = try c.decodeIfPresent(Bool.self, forKey: .lockScreenTimers)
         try prepareForImport()
     }
 
@@ -394,6 +640,11 @@ struct ProjectLibrary: Codable, Equatable {
             throw StoreError("Il file contiene identificatori duplicati di progetti o etichette.")
         }
         let labelIDs = Set(labels.map(\.id))
+        for label in labels {
+            if [label.weeklyGoalMinutes, label.monthlyGoalMinutes].compactMap({ $0 }).contains(where: { $0 <= 0 }) {
+                throw StoreError("Obiettivo non valido per «\(label.title)».")
+            }
+        }
         for project in all {
             if let label = project.labelID, !labelIDs.contains(label) {
                 throw StoreError("Etichetta mancante per «\(project.name)».")
@@ -700,7 +951,17 @@ final class LibraryStore {
 // MARK: - Gestione progetti
 
 final class ProjectManager: ObservableObject {
-    @Published private(set) var library = ProjectLibrary()
+    @Published private(set) var library = ProjectLibrary() {
+        didSet {
+            if oldValue.projects != projects || oldValue.backupProjects != backupProjects {
+                refreshTimerCandidates()
+            }
+            onLibraryChange?()
+        }
+    }
+    private(set) var timerCandidates: [WorkInterval] = []
+    private(set) var timeRevision = UUID()
+    var onLibraryChange: (() -> Void)?
     @Published private(set) var currentID: UUID?
     @Published private(set) var loadError: String?
     @Published var operationError: String?
@@ -834,7 +1095,7 @@ final class ProjectManager: ObservableObject {
         commit { data in
             try data.update(original.id) { item in
                 guard item.noteRows == original.noteRows else {
-                    throw StoreError("La nota è cambiata in un'altra finestra. Controlla le modifiche prima di riaprirla.")
+                    throw StoreError("La nota è cambiata durante la modifica. Per non sovrascrivere i nuovi dati, riapri la nota e controlla le righe.")
                 }
                 item.noteRows = NoteDay.sorted(rows.filter { !$0.isEmpty })
             }
@@ -855,12 +1116,47 @@ final class ProjectManager: ObservableObject {
         return true
     }
 
+    func refreshTimerCandidates() {
+        timerCandidates = WorkInterval.open(in: projects + backupProjects)
+        timeRevision = UUID()
+    }
+
+    func activeTimers(now: Date = Date()) -> [WorkInterval] {
+        timerCandidates.filter { $0.isActive(at: now) }
+    }
+
     func isProjectRunning(_ project: Project, now: Date = Date()) -> Bool {
-        guard let last = project.noteRows.last, project.noteRows.contains(where: { $0.orari.hasSuffix("-") })
-        else { return false }
-        let today = NoteDay.calendar.startOfDay(for: now)
-        let active = project.noteRows.last { $0.date == today } ?? last
-        return active.orari.hasSuffix("-")
+        timerCandidates.contains { $0.projectID == project.id && $0.isActive(at: now) }
+    }
+
+    @discardableResult
+    func stopTimer(_ id: String, now: Date = Date(), confirmLong: Bool = false) -> Bool {
+        guard let item = timerCandidates.first(where: { $0.id == id && $0.isActive(at: now) }),
+              confirmLong || !item.needsConfirmation(at: now) else { return false }
+        return commit { data in
+            try data.update(item.projectID) { project in
+                let stale = StoreError("Il cronometro è cambiato. Controlla la riga prima di riprovare.")
+                guard let index = project.noteRows.firstIndex(where: { $0.id == item.rowID }) else { throw stale }
+                let row = project.noteRows[index]
+                guard let day = row.date, let segment = row.segments.first(where: {
+                    $0.position == item.segment.position && $0.end == nil
+                }), WorkInterval(project: project, row: row, day: day, segment: segment).id == id else {
+                    throw stale
+                }
+                let minute = item.endMinute(at: now)
+                guard minute >= segment.start else {
+                    throw StoreError("L'ora attuale precede l'inizio. Correggi l'orario nella nota.")
+                }
+                // Modificare il solo token selezionato, anche con più trattini aperti.
+                let tokens = row.orari.split(whereSeparator: \.isWhitespace)
+                var text = row.orari
+                text.insert(contentsOf: TimeSegment.clock(minute), at: tokens[segment.position].endIndex)
+                project.noteRows[index].orari = text
+                if segment.position < tokens.count - 1 {
+                    project.noteRows[index].timerStartedAt = row.timerStartedAt
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -894,9 +1190,12 @@ final class ProjectManager: ObservableObject {
                     current.noteRows[i].orari += time
                 } else {
                     current.noteRows[i].orari += (current.noteRows[i].orari.isEmpty ? "" : " ") + time + "-"
+                    current.noteRows[i].timerStartedAt = now
                 }
             } else {
-                current.noteRows.append(NoteRow(giorno: NoteDay.string(today), orari: time + "-"))
+                var row = NoteRow(giorno: NoteDay.string(today), orari: time + "-")
+                row.timerStartedAt = now
+                current.noteRows.append(row)
             }
             data.projects[index] = current
         }
@@ -953,6 +1252,19 @@ final class ProjectManager: ObservableObject {
                 guard !title.isEmpty else { throw StoreError("Inserisci il nome dell'etichetta.") }
                 data.labels[i].title = title
             }
+        }
+    }
+
+    @discardableResult
+    func setGoals(_ label: ProjectLabel, week: Int?, month: Int?) -> Bool {
+        commit { data in
+            guard let index = data.labels.firstIndex(where: { $0.id == label.id }),
+                  data.labels[index].weeklyGoalMinutes == label.weeklyGoalMinutes,
+                  data.labels[index].monthlyGoalMinutes == label.monthlyGoalMinutes else {
+                throw StoreError("Gli obiettivi sono cambiati. Riapri l'etichetta prima di riprovare.")
+            }
+            data.labels[index].weeklyGoalMinutes = week
+            data.labels[index].monthlyGoalMinutes = month
         }
     }
 
@@ -1844,6 +2156,9 @@ struct NoteView: View {
     var projectManager: ProjectManager
     let compact: Bool
     @Binding var editingProject: Project?
+    var focusRowID: UUID? = nil
+    var startEditing = false
+    @State private var didPresentEditor = false
     private var isEditingNote: Bool { editingProject != nil }
     @State private var editedRows: [NoteRow] = []
     @State private var isFullscreenEdit = false
@@ -1937,13 +2252,22 @@ struct NoteView: View {
             ScrollView(isFullscreenEdit ? [.vertical, .horizontal] : .vertical) {
                 VStack(spacing: 10) {
                     ForEach($editedRows) { $row in
-                        rowEditor($row).id(row.id)
+                        rowEditor($row)
+                            .overlay {
+                                if row.id == focusRowID {
+                                    RoundedRectangle(cornerRadius: 10).stroke(.blue, lineWidth: 2)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .id(row.id)
                     }
                 }
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: editedRows.last?.id, initial: true) { _, last in
-                if let last { proxy.scrollTo(last, anchor: .bottomLeading) }
+            .onChange(of: editedRows.last?.id, initial: true) { old, last in
+                if old == last, let focusRowID, editedRows.contains(where: { $0.id == focusRowID }) {
+                    proxy.scrollTo(focusRowID, anchor: .leading)
+                } else if let last { proxy.scrollTo(last, anchor: .bottomLeading) }
             }
         }
     }
@@ -2105,13 +2429,20 @@ struct NoteView: View {
                                             .frame(minHeight: 60)
                                     }
                                     .padding(.vertical, 2)
+                                    .background {
+                                        if row.id == focusRowID {
+                                            RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.55))
+                                        }
+                                    }
                                     .id(row.id)
                                 }
                             }
                             .padding(.horizontal, 8)
                         }
                         .onChange(of: project.noteRows.last?.id, initial: true) { _, last in
-                            if let last { readProxy.scrollTo(last, anchor: .bottom) }
+                            if let focusRowID, project.noteRows.contains(where: { $0.id == focusRowID }) {
+                                readProxy.scrollTo(focusRowID, anchor: .center)
+                            } else if let last { readProxy.scrollTo(last, anchor: .bottom) }
                         }
                     }
                 }
@@ -2133,6 +2464,13 @@ struct NoteView: View {
         }
         .cornerRadius(25)
         .clipped()
+        .onAppear {
+            if startEditing && !didPresentEditor {
+                didPresentEditor = true
+                editedRows = project.noteRows
+                editingProject = project
+            }
+        }
         .sheet(item: $calendarRow) { row in
             calendarSheet(for: row.id)
         }
@@ -2206,7 +2544,7 @@ struct ComeFunzionaSheetView: View {
                         • Lo spostamento di una riga tra due progetti è immediato. ‘Annulla’ scarta solo le altre modifiche non salvate.
                         • Se necessario aggiungi nuove righe con ‘+’.
                         • Cambiando la data, le righe si riordinano secondo la sequenza cronologica.
-                        • Se un'attività eccede la mezzanotte, al momento di pigiarne il termine col pulsante scuro verrebbe creato un nuovo giorno: modifica invece le tracce del tempo inserendo un termine di fine orario che fuoriesca le 24. Ad esempio, se l'attività si è conclusa all'1:29, inserisci: -25:29.
+                        • Il pulsante nero lavora sempre su oggi. Dopo mezzanotte usa «Ferma» nei cronometri attivi per chiudere l'intervallo precedente, oppure correggilo a mano. Per esempio, un turno iniziato alle 23:00 e terminato all'1:29 diventa 23:00-25:29, tutto sul giorno di partenza.
                         """)
                             .font(.body)
                             .lineSpacing(4)
@@ -2257,6 +2595,19 @@ struct ComeFunzionaSheetView: View {
                         """)
                             .font(.body)
                             .lineSpacing(4)
+                    }
+
+                    Group {
+                        Text("Il tempo sul sentiero")
+                            .font(.headline)
+                        Text("""
+                        • Il cronometro numerato tra Gestione Progetti e il pulsante giallo elenca tutte le attività aperte, anche nascoste o archiviate. Tocca una voce per leggere o modificare la nota. «Ferma» chiude solo quell'intervallo. Dopo 24 ore devi confermare la durata oppure correggere la nota.
+                        • Nelle Impostazioni puoi disattivare la visualizzazione sulla schermata di blocco e sulla Dynamic Island. Mostra il timer più recente e il numero degli altri. Tocca la scheda per aprire l'elenco o «Ferma» per chiudere il timer visibile. Il limite di 8 ore di iOS riguarda solo la visualizzazione.
+                        • Nell'orologio, «Giornata» ordina gli intervalli e segnala pause non registrate e sovrapposizioni. Le ore registrate sommano gli intervalli chiusi; il tempo coperto conta una sola volta le ore in comune. Tocca un intervallo per aprire la relativa riga.
+                        • In «Obiettivi» tocca un'etichetta per impostare ore e minuti a settimana (lunedì–domenica) e al mese. Le barre contano solo le ore confermate; i minuti in corso sono indicati a parte. Anche per i periodi passati il confronto è con l'obiettivo attuale.
+                        """)
+                        .font(.body)
+                        .lineSpacing(4)
                     }
 
                     // 🏔️ Buone Pratiche
@@ -2486,61 +2837,600 @@ struct EtichetteMostrateSheet: View {
     }
 }
 
-// MARK: - Conteggio Ore
-struct HoursCountSheetView: View {
+// MARK: - Nota da un intervallo
+
+private struct IntervalNote: Identifiable {
+    let item: WorkInterval
+    var edit = false
+    var id: String { item.id }
+}
+
+private struct IntervalNoteSheet: View {
+    @ObservedObject var manager: ProjectManager
+    let route: IntervalNote
     @Environment(\.dismiss) private var dismiss
-    @State private var fromDate = Date()
-    @State private var toDate = Date()
-    @State private var showIssues = false
-    @State private var index: HoursIndex?
-    let projects: [Project]
-    let labels: [ProjectLabel]
+    @State private var editing: Project?
+
+    private var project: Project? {
+        (manager.projects + manager.backupProjects).first { $0.id == route.item.projectID }
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack { dateFilters.fixedSize() }
-                    VStack { dateFilters }
+            Group {
+                if let original = editing ?? project {
+                    NoteView(project: original, projectManager: manager, compact: false,
+                             editingProject: $editing, focusRowID: route.item.rowID,
+                             startEditing: route.edit)
+                        .padding(8)
+                        .background(Color(hex: "#54c0ff").ignoresSafeArea())
+                        .environment(\.colorScheme, .light)
+                } else {
+                    ContentUnavailableView("Nota non disponibile", systemImage: "doc")
                 }
-                .environment(\.locale, Locale(identifier: "it_IT"))
-                .environment(\.calendar, NoteDay.calendar)
+            }
+            .navigationTitle(NoteDay.string(route.item.day, format: "d MMMM yyyy"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if editing == nil {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Chiudi") { dismiss() }.accessibilityIdentifier("closeIntervalNote")
+                    }
+                }
+            }
+            .storageErrors(manager)
+        }
+        .environment(\.colorScheme, .light)
+        .interactiveDismissDisabled(editing != nil)
+    }
+}
+
+private struct LabelDot: View {
+    let label: ProjectLabel?
+
+    var body: some View {
+        Circle().fill(label.map { Color(hex: $0.color) } ?? Color.secondary)
+            .frame(width: 12, height: 12)
+            .overlay(Circle().stroke(.primary.opacity(0.15)))
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Cronometri attivi
+
+private struct TimerStopRequest: Identifiable {
+    let timer: WorkInterval
+    let now: Date
+    var id: String { timer.id }
+}
+
+@MainActor
+private final class TimerPanel: ObservableObject {
+    @Published var requestedConfirmation: String?
+    init(confirming id: String?) { requestedConfirmation = id }
+}
+
+private struct TimersSheet: View {
+    @ObservedObject var manager: ProjectManager
+    @ObservedObject var panel: TimerPanel
+    @Environment(\.dismiss) private var dismiss
+    @State private var note: IntervalNote?
+    @State private var pending: TimerStopRequest?
+
+    var body: some View {
+        NavigationStack {
+            TimelineView(.everyMinute) { _ in
+                let now = Date()
+                let timers = manager.activeTimers(now: now)
+                if timers.isEmpty {
+                    ContentUnavailableView("Nessun cronometro attivo", systemImage: "stopwatch",
+                                           description: Text("Usa «Pigia il tempo» per avviare un'attività."))
+                } else {
+                    List(timers) { item in
+                        timerRow(item, now: now)
+                    }
+                    .listStyle(.insetGrouped)
+                }
+            }
+            .navigationTitle("Cronometri attivi")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
+            }
+            .storageErrors(manager)
+        }
+        .onChange(of: panel.requestedConfirmation, initial: true) {
+            guard let id = panel.requestedConfirmation else { return }
+            panel.requestedConfirmation = nil
+            let now = Date()
+            if let item = manager.activeTimers(now: now).first(where: { $0.id == id && $0.needsConfirmation(at: now) }) {
+                pending = TimerStopRequest(timer: item, now: now)
+            }
+        }
+        .fullScreenCover(item: $note) { route in
+            IntervalNoteSheet(manager: manager, route: route)
+        }
+        .alert("Confermi la durata?", isPresented: Binding(get: { pending != nil }, set: {
+            if !$0 { pending = nil }
+        }), presenting: pending) { request in
+            Button("Ferma", role: .destructive) {
+                manager.stopTimer(request.id, now: request.now, confirmLong: true)
+            }
+            Button("Correggi nella nota") { note = IntervalNote(item: request.timer, edit: true) }
+            Button("Annulla", role: .cancel) {}
+        } message: { request in
+            let timer = request.timer
+            Text("Su «\(timer.projectName)» registrerai \(minutesString(timer.elapsed(at: request.now))) il \(NoteDay.string(timer.day, format: "dd/MM/yyyy")), dalle \(TimeSegment.clock(timer.segment.start)) alle \(TimeSegment.clock(timer.endMinute(at: request.now))).")
+        }
+    }
+
+    private func timerRow(_ item: WorkInterval, now: Date) -> some View {
+        let label = manager.labels.first { $0.id == item.labelID }
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                note = IntervalNote(item: item)
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        LabelDot(label: label)
+                        Text(label?.title ?? "Senza etichetta").font(.subheadline).foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(item.projectName).font(.headline)
+                    Text("\(NoteDay.string(item.day, format: "dd/MM/yyyy")) · dalle \(TimeSegment.clock(item.segment.start))")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Apre la nota alla riga del cronometro")
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    if item.isOvernight(at: now) {
+                        Text("Da chiudere").font(.caption.bold()).foregroundStyle(.orange)
+                    }
+                    if let start = item.startedAt {
+                        Text(start, style: .timer)
+                            .font(.title2.monospacedDigit().bold()).lineLimit(1).minimumScaleFactor(0.55)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button {
+                    let when = Date()
+                    if item.needsConfirmation(at: when) {
+                        pending = TimerStopRequest(timer: item, now: when)
+                    } else {
+                        manager.stopTimer(item.id, now: when)
+                    }
+                } label: {
+                    Label("Ferma", systemImage: "stop.fill").font(.subheadline.bold()).padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent).tint(.yellow).foregroundStyle(.black)
+                .accessibilityLabel("Ferma \(item.projectName)")
+            }
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+// MARK: - Giornata
+
+private struct DayView: View {
+    let index: HoursIndex
+    let labels: [ProjectLabel]
+    let now: Date
+    @Binding var selected: Date?
+    @Binding var note: IntervalNote?
+
+    private var day: Date { NoteDay.calendar.startOfDay(for: selected ?? now) }
+
+    private func arrow(_ step: Int) -> some View {
+        let next = NoteDay.calendar.date(byAdding: .day, value: step, to: day) ?? day
+        return Button {
+            selected = NoteDay.calendar.isDate(next, inSameDayAs: now) ? nil : next
+        } label: {
+            Image(systemName: step < 0 ? "chevron.left" : "chevron.right")
+                .font(.headline).frame(width: 40, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(step < 0 ? "Giorno precedente" : "Giorno successivo")
+        .disabled(!NoteDay.allowedDates.contains(next))
+    }
+
+    private func summary(_ name: String, _ minutes: Int) -> some View {
+        VStack(spacing: 3) {
+            Text(name).font(.caption).foregroundStyle(.secondary)
+            Text(minutesString(minutes)).font(.title3.bold().monospacedDigit())
+                .lineLimit(1).minimumScaleFactor(0.65)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+
+    var body: some View {
+        let report = index.report(for: day, now: now)
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                arrow(-1)
+                DatePicker("Giorno", selection: Binding(get: { day }, set: { selected = $0 }),
+                           in: NoteDay.allowedDates, displayedComponents: .date)
+                    .labelsHidden()
+                    .environment(\.locale, Locale(identifier: "it_IT"))
+                    .environment(\.calendar, NoteDay.calendar)
+                arrow(1)
+                Spacer(minLength: 4)
+                Button("Oggi") { selected = nil }.font(.subheadline.bold()).frame(minHeight: 44)
+            }
+            .padding(.horizontal, 12)
+            .padding(.trailing, 6)
+            Divider()
+            HStack(spacing: 0) {
+                summary("Ore registrate", report.registered)
+                Divider().frame(height: 34)
+                summary("Tempo coperto", report.covered)
+            }
+            .padding(.vertical, 12)
+            if report.hasOpenIntervals {
+                Text("+ \(minutesString(report.provisional)) in corso · fuori dai totali")
+                    .font(.caption).foregroundStyle(.secondary).padding(.bottom, 10)
+            }
+            Divider()
+            if report.entries.isEmpty {
+                ContentUnavailableView("Nessuna attività", systemImage: "calendar",
+                                       description: Text("Nessun intervallo registrato in questa giornata."))
+                    .frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(report.entries) { entry in
+                            let item = entry.interval
+                            if entry.gapBefore > 0 {
+                                let start = item.segment.start - entry.gapBefore
+                                HStack(spacing: 6) {
+                                    Text("\(TimeSegment.display(start))–\(TimeSegment.display(item.segment.start))")
+                                    Spacer(minLength: 0)
+                                    Text("Non registrato")
+                                    Spacer(minLength: 0)
+                                    Text(minutesString(entry.gapBefore))
+                                }
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                .padding(.horizontal, 12).padding(.vertical, 4)
+                                .accessibilityElement(children: .combine)
+                            }
+                            Button { note = IntervalNote(item: item) } label: {
+                                DayRow(item: item, label: labels.first { $0.id == item.labelID },
+                                       overlap: entry.overlaps, now: now)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Apre la nota alla riga dell'intervallo")
+                        }
+                    }
+                    .padding(12)
+                }
+                .id(day)
+                .background(Color(uiColor: .systemGroupedBackground))
+            }
+        }
+    }
+}
+
+private struct DayRow: View {
+    let item: WorkInterval
+    let label: ProjectLabel?
+    let overlap: Bool
+    let now: Date
+
+    var body: some View {
+        let segment = item.segment
+        let live = segment.end == nil
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(TimeSegment.display(segment.start)).fontWeight(.semibold)
+                Text(segment.end.map(TimeSegment.display) ?? "…").foregroundStyle(.secondary)
+            }
+            .font(.subheadline.monospacedDigit())
+            .frame(minWidth: 48, alignment: .leading)
+            Capsule().fill(label.map { Color(hex: $0.color) } ?? Color.secondary)
+                .frame(width: 4)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.projectName).font(.headline).lineLimit(2)
+                Text(label?.title ?? "Senza etichetta").font(.caption).foregroundStyle(.secondary)
+                if overlap {
+                    Label("Sovrapposto", systemImage: "square.on.square")
+                        .font(.caption.bold()).foregroundStyle(.orange)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(minutesString(live ? item.elapsed(at: now) : segment.duration))
+                    .font(.subheadline.monospacedDigit().bold()).lineLimit(1).minimumScaleFactor(0.65)
+                if live {
+                    Text(item.isOvernight(at: now) ? "Da chiudere" : "In corso")
+                        .font(.caption2.bold()).foregroundStyle(.black)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(.yellow, in: Capsule())
+                }
+            }
+            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13))
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Obiettivi orari
+
+struct GoalInput {
+    var hours = ""
+    var minutes = ""
+
+    init(_ total: Int? = nil) {
+        if let total {
+            hours = String(total / 60)
+            minutes = String(total % 60)
+        }
+    }
+
+    func value() throws -> Int? {
+        let h = hours.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = minutes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if h.isEmpty && m.isEmpty { return nil }
+        guard let hh = Int(h.isEmpty ? "0" : h), let mm = Int(m.isEmpty ? "0" : m),
+              hh >= 0, (0...59).contains(mm), hh <= (Int.max - mm) / 60, hh > 0 || mm > 0
+        else { throw StoreError("Inserisci una durata positiva con minuti da 0 a 59, oppure lascia entrambi i campi vuoti.") }
+        return hh * 60 + mm
+    }
+}
+
+private struct EditGoalsSheet: View {
+    @ObservedObject var manager: ProjectManager
+    let label: ProjectLabel
+    @Environment(\.dismiss) private var dismiss
+    @State private var week: GoalInput
+    @State private var month: GoalInput
+    @State private var error: String?
+    @FocusState private var field: String?
+
+    init(manager: ProjectManager, label: ProjectLabel) {
+        self.manager = manager
+        self.label = label
+        _week = State(initialValue: GoalInput(label.weeklyGoalMinutes))
+        _month = State(initialValue: GoalInput(label.monthlyGoalMinutes))
+    }
+
+    private func fields(_ period: GoalPeriod, _ input: Binding<GoalInput>) -> some View {
+        let title = period == .week ? "Settimanali" : "Mensili"
+        return Section(title) {
+            HStack(spacing: 10) {
+                TextField("0", text: input.hours).focused($field, equals: title + "h")
+                    .accessibilityLabel("Ore \(title.lowercased())")
+                Text("ore")
+                TextField("0", text: input.minutes).focused($field, equals: title + "m")
+                    .accessibilityLabel("Minuti \(title.lowercased())")
+                Text("min")
+                Button {
+                    input.wrappedValue = GoalInput()
+                    error = nil
+                } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(period == .week ? "Rimuovi obiettivo settimanale" : "Rimuovi obiettivo mensile")
+            }
+            .keyboardType(.numberPad)
+            .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func save() {
+        do {
+            if manager.setGoals(label, week: try week.value(), month: try month.value()) { dismiss() }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                HStack { LabelDot(label: label); Text(label.title).font(.headline) }
+                fields(.week, $week)
+                fields(.month, $month)
+                if let error { Text(error).font(.subheadline).foregroundStyle(.red) }
+                Text("Gli obiettivi sono facoltativi. Svuota i due campi di un periodo per rimuoverlo. Il traguardo attuale vale anche per i confronti con il passato.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .navigationTitle("Modifica obiettivi")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("Salva", action: save) }
+                ToolbarItemGroup(placement: .keyboard) {
+                    if field != nil { Spacer(); Button("Fine") { field = nil } }
+                }
+            }
+            .storageErrors(manager)
+        }
+    }
+}
+
+private struct GoalsView: View {
+    @ObservedObject var manager: ProjectManager
+    let index: HoursIndex
+    let now: Date
+    @Binding var period: GoalPeriod
+    @Binding var selected: Date?
+    @State private var editing: ProjectLabel?
+
+    private var range: ClosedRange<Date> { period.dates(containing: selected ?? now) }
+
+    private func arrow(_ step: Int) -> some View {
+        let base = step < 0 ? range.lowerBound : range.upperBound
+        let date = NoteDay.calendar.date(byAdding: .day, value: step, to: base) ?? base
+        return Button {
+            selected = period.dates(containing: now).contains(date) ? nil : date
+        } label: {
+            Image(systemName: step < 0 ? "chevron.left" : "chevron.right")
+                .font(.headline).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(step < 0 ? "Periodo precedente" : "Periodo successivo")
+        .disabled(!NoteDay.allowedDates.contains(date) || date > now)
+    }
+
+    private var periodTitle: String {
+        if period == .month { return NoteDay.string(range.lowerBound, format: "LLLL yyyy") }
+        let start = NoteDay.string(range.lowerBound, format: "d MMM")
+        let end = NoteDay.string(range.upperBound, format: "d MMM yyyy")
+        return "\(start) – \(end)"
+    }
+
+    var body: some View {
+        let totals = index.totals(from: range.lowerBound, to: range.upperBound)
+        let pending = index.pending(in: range, now: now)
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                ForEach(GoalPeriod.allCases, id: \.self) { value in
+                    Button {
+                        period = value
+                        selected = nil
+                    } label: {
+                        Text(value.rawValue).font(.subheadline.bold()).padding(.vertical, 7)
+                            .padding(.horizontal, 12)
+                            .background(value == period ? Color.accentColor.opacity(0.13) : Color.clear,
+                                        in: Capsule())
+                    }
+                    .foregroundStyle(period == value ? Color.accentColor : Color.secondary)
+                    .accessibilityAddTraits(period == value ? .isSelected : [])
+                }
+                Spacer(minLength: 0)
+                if selected != nil { Button("Oggi") { selected = nil }.font(.subheadline.bold()) }
+            }
+            .padding(.horizontal)
+            HStack {
+                arrow(-1)
+                Text(periodTitle).font(.headline).frame(maxWidth: .infinity)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                arrow(1)
+            }
+            .padding(.horizontal, 8)
+            Divider()
+            if manager.labels.isEmpty {
+                ContentUnavailableView("Nessuna etichetta", systemImage: "target",
+                    description: Text("Crea un'etichetta in Gestione Progetti per assegnarle un obiettivo."))
+                    .frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(manager.labels) { label in
+                            Button { editing = label } label: {
+                                GoalRow(label: label, goal: period.goal(label), confirmed: totals[label.id] ?? 0,
+                                        pending: pending[label.id])
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Modifica gli obiettivi di \(label.title)")
+                        }
+                    }
+                    .padding(12)
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+            }
+        }
+        .sheet(item: $editing) { label in EditGoalsSheet(manager: manager, label: label) }
+    }
+}
+
+private struct GoalRow: View {
+    let label: ProjectLabel
+    let goal: Int?
+    let confirmed: Int
+    let pending: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                LabelDot(label: label)
+                Text(label.title).font(.headline)
+                Spacer()
+                Image(systemName: "pencil").foregroundStyle(.secondary)
+            }
+            if let goal {
+                let progress = GoalProgress(confirmed: confirmed, goal: goal)
+                let reached = confirmed >= goal
+                HStack {
+                    Text("\(minutesString(confirmed)) / \(minutesString(goal))")
+                        .font(.subheadline.monospacedDigit())
+                    Spacer()
+                    Text(progress.percent).font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(reached ? Color.green : .primary)
+                }
+                ProgressView(value: min(1, progress.ratio))
+                    .tint(reached ? .green : .blue)
+                Text(progress.difference).font(.subheadline)
+                    .foregroundStyle(reached ? Color.green : .secondary)
+            } else {
+                HStack {
+                    Text(minutesString(confirmed)).font(.subheadline.monospacedDigit())
+                    Spacer()
+                    Text("Imposta obiettivo").font(.subheadline).foregroundStyle(.blue)
+                }
+            }
+            if let pending {
+                Label("+ \(minutesString(pending)) in corso", systemImage: "stopwatch")
+                    .font(.caption.bold()).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Conteggio Ore
+struct HoursCountSheetView: View {
+    private enum Page: String, CaseIterable {
+        case totals = "Conteggio", day = "Giornata", goals = "Obiettivi"
+    }
+
+    @ObservedObject var manager: ProjectManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var page: Page = .totals
+    @State private var fromDate = Date()
+    @State private var toDate = Date()
+    @State private var selectedDay: Date?
+    @State private var goalPeriod: GoalPeriod = .week
+    @State private var goalDate: Date?
+    @State private var showIssues = false
+    @State private var index: HoursIndex?
+    @State private var note: IntervalNote?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                Picker("Sezione", selection: $page) {
+                    ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
                 .padding(.horizontal)
-                Divider()
+                .padding(.top, 6)
 
                 if let index {
-                    let totals = index.totals(from: fromDate, to: toDate)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(labels) { label in
-                                HStack {
-                                    Circle()
-                                        .fill(Color(hex: label.color))
-                                        .frame(width: 14, height: 14)
-                                    Text(label.title)
-                                    Spacer()
-                                    Text(minutesString(totals[label.id] ?? 0))
-                                }
-                                .padding(.horizontal)
-                            }
-
-                            Divider().padding(.horizontal)
-
-                            HStack {
-                                Text("Senza etichetta")
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(minutesString(totals[nil] ?? 0))
-                            }
-                            .padding(.horizontal)
+                    switch page {
+                    case .totals:
+                        counts(index)
+                    case .day:
+                        TimelineView(.everyMinute) { _ in
+                            DayView(index: index, labels: manager.labels, now: Date(),
+                                    selected: $selectedDay, note: $note)
                         }
-                        .padding(.vertical, 8)
+                    case .goals:
+                        TimelineView(.everyMinute) { _ in
+                            GoalsView(manager: manager, index: index, now: Date(),
+                                      period: $goalPeriod, selected: $goalDate)
+                        }
                     }
                 } else {
                     ProgressView("Calcolo in corso…").frame(maxHeight: .infinity)
                 }
             }
-            .navigationTitle("Conteggio ore")
+            .navigationTitle(page == .totals ? "Conteggio ore" : page.rawValue)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Chiudi") { dismiss() }
@@ -2555,9 +3445,13 @@ struct HoursCountSheetView: View {
                 }
             }
         }
-        .task {
-            let input = projects
-            index = await Task.detached(priority: .userInitiated) { HoursIndex(projects: input) }.value
+        .task(id: manager.timeRevision) {
+            let input = manager.projects + manager.backupProjects
+            let result = await Task.detached(priority: .userInitiated) { HoursIndex(projects: input) }.value
+            if !Task.isCancelled { index = result }
+        }
+        .fullScreenCover(item: $note) { route in
+            IntervalNoteSheet(manager: manager, route: route)
         }
         .sheet(isPresented: $showIssues) {
             NavigationStack {
@@ -2583,6 +3477,40 @@ struct HoursCountSheetView: View {
         }
     }
 
+    private func counts(_ index: HoursIndex) -> some View {
+        let totals = index.totals(from: fromDate, to: toDate)
+        return VStack(spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack { dateFilters.fixedSize() }
+                VStack { dateFilters }
+            }
+            .environment(\.locale, Locale(identifier: "it_IT"))
+            .environment(\.calendar, NoteDay.calendar)
+            .padding(.horizontal)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    ForEach(manager.labels) { label in
+                        HStack(spacing: 10) {
+                            LabelDot(label: label)
+                            Text(label.title)
+                            Spacer()
+                            Text(minutesString(totals[label.id] ?? 0)).monospacedDigit()
+                        }
+                    }
+                    Divider()
+                    HStack {
+                        Text("Senza etichetta").foregroundColor(.secondary)
+                        Spacer()
+                        Text(minutesString(totals[nil] ?? 0)).monospacedDigit()
+                    }
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
     @ViewBuilder private var dateFilters: some View {
         DatePicker("Da", selection: $fromDate, in: NoteDay.allowedDates, displayedComponents: .date)
         DatePicker("A", selection: $toDate, in: NoteDay.allowedDates, displayedComponents: .date)
@@ -2592,48 +3520,55 @@ struct HoursCountSheetView: View {
 // MARK: - Impostazioni
 struct SettingsSheetView: View {
     @ObservedObject var projectManager: ProjectManager
-    @Environment(\.presentationMode) var presentationMode
+    @ObservedObject private var runtime = TimerRuntime.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private func setting(_ name: String, accessibility: String, enabled: Bool,
+                         action: @escaping () -> Void) -> some View {
+        HStack(spacing: 16) {
+            Text(name)
+                .font(.headline)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(action: action) {
+                Text(enabled ? "ON" : "OFF")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(minWidth: 42)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(enabled ? Color.green : Color.red))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel(accessibility)
+            .accessibilityValue(enabled ? "Attivo" : "Disattivo")
+        }
+        .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                HStack(spacing: 12) {
-                    Text("Pulsante giallo scorre attraverso le etichette collassate con '>'")
-                        .font(.headline)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Spacer(minLength: 16)
-
-                    Button(action: {
-                        projectManager.setPreference(\.cycleIncludesCollapsedLabels, !projectManager.preferences.cycleIncludesCollapsedLabels)
-                    }) {
-                        Text(projectManager.preferences.cycleIncludesCollapsedLabels ? "ON" : "OFF")
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(
-                                Capsule()
-                                    .fill(projectManager.preferences.cycleIncludesCollapsedLabels ? Color.green : Color.red)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .accessibilityLabel("Includi etichette collassate")
-                    .accessibilityValue(projectManager.preferences.cycleIncludesCollapsedLabels ? "Attivo" : "Disattivo")
+                let prefs = projectManager.preferences
+                setting("Pulsante giallo scorre attraverso le etichette collassate con '>'",
+                        accessibility: "Includi etichette collassate", enabled: prefs.cycleIncludesCollapsedLabels) {
+                    projectManager.setPreference(\.cycleIncludesCollapsedLabels, !prefs.cycleIncludesCollapsedLabels)
                 }
-                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
+                setting("Mostra cronometri sulla schermata di blocco",
+                        accessibility: "Mostra cronometri sulla schermata di blocco", enabled: prefs.showsLiveTimers) {
+                    projectManager.setPreference(\.lockScreenTimers, !prefs.showsLiveTimers)
+                }
+                if prefs.showsLiveTimers {
+                    Text(runtime.activityNotice ?? "Mostra il nome e la durata dell'ultimo cronometro, anche per progetti nascosti. Se iOS termina la visualizzazione, il tempo continua a scorrere nell'app.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
-            .listStyle(PlainListStyle())
+            .listStyle(.plain)
             .navigationTitle("Impostazioni")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Chiudi") {
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
             }
         }
         .storageErrors(projectManager)
@@ -3009,7 +3944,7 @@ struct ProjectManagerView: View {
                 SettingsSheetView(projectManager: projectManager)
             }
             .sheet(isPresented: $showHoursCount) {
-                HoursCountSheetView(projects: projectManager.projects + projectManager.backupProjects, labels: projectManager.labels)
+                HoursCountSheetView(manager: projectManager)
             }
             .sheet(isPresented: $showAnniMostratiBackup) {
                 AnniMostratiSheet(projectManager: projectManager) {
@@ -3415,23 +4350,45 @@ struct ContentView: View {
         .frame(height: size)
     }
 
-    private func lowerRow(size: CGFloat, list: [Project]) -> some View {
-        HStack {
+    private func lowerRow(size: CGFloat, list: [Project], width: CGFloat) -> some View {
+        let count = projectManager.activeTimers().count
+        let inset = size < 120 ? 16.0 : 30.0
+        let margin = count == 0 ? inset : min(inset, max(8, (width - 2 * size - 60) / 2))
+        let side = count == 0 ? size : min(size, max(76, (width - 2 * margin - 60) / 2))
+        return HStack(spacing: 0) {
             Button(action: { showManager = true }) {
                 Text("Gestione\nProgetti")
-                    .font(size < 94 ? .subheadline.bold() : .headline)
+                    .font(side < 94 ? .subheadline.bold() : .headline)
                     .multilineTextAlignment(.center)
-                    .frame(width: size, height: size)
+                    .frame(width: side, height: side)
                     .background(.white, in: Circle())
                     .overlay(Circle().stroke(.black, lineWidth: 2))
             }
-            Spacer()
+            Spacer(minLength: 0)
+            if count > 0 {
+                Button {
+                    isHomeSearchFocused = false
+                    TimerRuntime.shared.presentTimers()
+                } label: {
+                    VStack(spacing: 0) {
+                        Image(systemName: "stopwatch.fill").font(.system(size: 18))
+                        Text(String(count)).font(.caption.bold().monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                    }
+                    .frame(width: 46, height: 46)
+                    .background(.white, in: Circle())
+                    .overlay(Circle().stroke(.black, lineWidth: 2))
+                }
+                .accessibilityLabel("Cronometri attivi")
+                .accessibilityValue(String(count))
+                Spacer(minLength: 0)
+            }
             VStack(spacing: 0) {
                 ForEach([-1, 1], id: \.self) { direction in
                     Button(action: { projectManager.step(direction, in: list) }) {
                         Image(systemName: direction < 0 ? "chevron.up" : "chevron.down")
                             .font(.title2)
-                            .frame(width: size, height: size / 2)
+                            .frame(width: side, height: side / 2)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel(direction < 0 ? "Progetto precedente" : "Progetto successivo")
@@ -3444,7 +4401,7 @@ struct ContentView: View {
             .opacity(list.isEmpty ? 0.55 : 1)
         }
         .foregroundColor(.black)
-        .padding(.horizontal, size < 120 ? 16 : 30)
+        .padding(.horizontal, margin)
     }
 
     var body: some View {
@@ -3475,7 +4432,7 @@ struct ContentView: View {
                 }
                 if !isEditingNote && !typingInLandscape {
                     timerRow(size: size, backup: backup)
-                    lowerRow(size: size, list: list)
+                    lowerRow(size: size, list: list, width: geo.size.width)
                 }
             }
             .padding(.vertical, compact ? 4 : 12)
@@ -3512,17 +4469,163 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Schermata di blocco
+
+// Un solo proprietario del registro, anche quando iOS avvia l'intent a freddo.
+@MainActor
+final class TimerRuntime: ObservableObject {
+    static let shared = TimerRuntime()
+    let manager = ProjectManager()
+    private var queuedPanel: TimerPanel?
+    @Published private(set) var activityNotice: String?
+
+    private var updates: Task<Void, Never>?
+    private var nextStart: Task<Void, Never>?
+
+    private init() {
+        manager.onLibraryChange = { [weak self] in self?.synchronize() }
+    }
+
+    func presentTimers(confirming id: String? = nil) {
+        queuedPanel = TimerPanel(confirming: id)
+        showQueuedPanel()
+    }
+
+    // Un tocco sull'isola può arrivare con una o più schede già aperte.
+    // Presentiamo sopra l'ultima, senza chiuderla né perdere eventuali bozze.
+    func showQueuedPanel() {
+        guard let panel = queuedPanel, manager.loadError == nil,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              var presenter = scene.keyWindow?.rootViewController else { return }
+        while let next = presenter.presentedViewController { presenter = next }
+        if let transition = presenter.transitionCoordinator,
+           transition.animate(alongsideTransition: nil, completion: { [weak self] _ in
+               Task { @MainActor in self?.showQueuedPanel() }
+           }) { return }
+        queuedPanel = nil
+        if let list = presenter as? UIHostingController<TimersSheet> {
+            list.rootView.panel.requestedConfirmation = panel.requestedConfirmation
+        } else {
+            let list = UIHostingController(rootView: TimersSheet(manager: manager, panel: panel))
+            list.modalPresentationStyle = .pageSheet
+            presenter.present(list, animated: true)
+        }
+    }
+
+    // Un link può solo navigare. Non può fermare un cronometro né
+    // autorizzare il salvataggio, neppure se proviene da un'altra app.
+    func openTimersURL(_ url: URL) {
+        guard let route = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              route.scheme == MonteOreAttributes.timersURL.scheme,
+              route.host == MonteOreAttributes.timersURL.host, route.path.isEmpty else { return }
+        let now = Date()
+        let id = route.queryItems?.first(where: { $0.name == "conferma" })?.value
+        let item = manager.activeTimers(now: now).first { $0.id == id && $0.needsConfirmation(at: now) }
+        presentTimers(confirming: item?.id)
+    }
+
+    // Le scritture del registro sono sincrone; ActivityKit è asincrono.
+    // Serializzare gli aggiornamenti evita due Live Activity premendo rapidamente.
+    @discardableResult
+    func synchronize() -> Task<Void, Never> {
+        let prior = updates
+        let update = Task { [weak self] in
+            await prior?.value
+            guard let self else { return }
+            await self.reconcile()
+        }
+        updates = update
+        return update
+    }
+
+    private func reconcile() async {
+        typealias Live = Activity<MonteOreAttributes>
+        let now = Date()
+        nextStart?.cancel()
+        if let date = manager.timerCandidates.compactMap(\.startedAt).last(where: { $0 > now }) {
+            nextStart = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(min(86400, date.timeIntervalSince(now)))) }
+                catch { return }
+                self?.manager.objectWillChange.send()
+                self?.synchronize()
+            }
+        }
+        let activities = Live.activities.filter { $0.activityState == .active || $0.activityState == .stale }
+        let enabled = manager.preferences.showsLiveTimers
+        let authorized = ActivityAuthorizationInfo().areActivitiesEnabled
+        let installed = Bundle.main.builtInPlugInsURL.map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("MonteOreLive.appex").path)
+        } ?? false
+        activityNotice = nil
+        if enabled && !installed {
+            activityNotice = "Estensione assente. Durante l'installazione conserva l'estensione MonteOreLive."
+        } else if enabled && !authorized {
+            activityNotice = "Le attività in tempo reale sono disattivate in iOS."
+        }
+        let timers = manager.activeTimers(now: now)
+        guard manager.loadError == nil, enabled, authorized, installed,
+              let state = Self.state(for: timers) else {
+            for activity in activities { await activity.end(nil, dismissalPolicy: .immediate) }
+            return
+        }
+        let content = ActivityContent(state: state, staleDate: state.confirmAfter > now ? state.confirmAfter : nil)
+        if let activity = activities.first {
+            for duplicate in activities.dropFirst() { await duplicate.end(nil, dismissalPolicy: .immediate) }
+            if activity.content.state != state || activity.content.staleDate != content.staleDate {
+                await activity.update(content)
+            }
+        } else if UIApplication.shared.applicationState == .active {
+            do {
+                _ = try Live.request(attributes: MonteOreAttributes(), content: content, pushType: nil)
+            } catch {
+                activityNotice = "Impossibile mostrare il cronometro sulla schermata di blocco. I tempi sono salvati nell'app."
+            }
+        }
+    }
+
+    nonisolated static func state(for timers: [WorkInterval]) -> MonteOreAttributes.ContentState? {
+        guard let item = timers.first, let start = item.startedAt, let threshold = item.confirmationDate else { return nil }
+        // ActivityKit limita a 4 KB il contenuto. Non inviamo mai il testo delle note.
+        let name = String(item.projectName.unicodeScalars.prefix(128))
+        return .init(intervalID: item.id, projectName: name, startedAt: start,
+                     confirmAfter: threshold, otherCount: timers.count - 1)
+    }
+}
+
 // MARK: - App Entry
 @main
 struct MyTimeTrackerApp: App {
-    @StateObject private var projectManager = ProjectManager()
+    @Environment(\.scenePhase) private var phase
+    @StateObject private var projectManager = TimerRuntime.shared.manager
 
     var body: some Scene {
         WindowGroup {
-            if projectManager.loadError != nil {
-                RecoveryView(manager: projectManager)
-            } else {
-                ContentView(projectManager: projectManager)
+            Group {
+                if projectManager.loadError != nil {
+                    RecoveryView(manager: projectManager)
+                } else {
+                    ContentView(projectManager: projectManager)
+                }
+            }
+            .onOpenURL { url in
+                TimerRuntime.shared.openTimersURL(url)
+            }
+            .onContinueUserActivity(NSUserActivityTypeLiveActivity) { _ in
+                TimerRuntime.shared.presentTimers()
+            }
+            .onChange(of: phase, initial: true) {
+                if phase == .active {
+                    projectManager.refreshTimerCandidates()
+                    projectManager.objectWillChange.send()
+                    TimerRuntime.shared.synchronize()
+                    TimerRuntime.shared.showQueuedPanel()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                projectManager.refreshTimerCandidates()
+                projectManager.objectWillChange.send()
+                TimerRuntime.shared.synchronize()
             }
         }
     }
