@@ -1,6 +1,4 @@
-//4.5.2 TOP //CODEX: corretto il filtro "anni mostrati" nelle mensilità passate, esteso le ricerche con bottone lente (ora ricerca anche nella cella delle date), aggiunto ricerca con Lente in visione Home che modifica funzionamento tasto giallo, aggiunti '>' per collasso etichette persistente in visione progetto, aggiunto conteggio ore con gestione “anno mancante” (icona orologio), e un pannello Impostazioni con toggle persistente. In più ho rifinito layout e posizionamento dei pulsanti in Home, aggiunto icone (lente, orologio, ingranaggio) e reso la UI stabile senza spostamenti indesiderati
 import SwiftUI
-import AVFoundation
 import UniformTypeIdentifiers
 
 // MARK: - Color Extensions
@@ -61,22 +59,8 @@ extension UIColor {
     }
 }
 
-// MARK: - Alert Structures
-struct AlertError: Identifiable {
-    var id: String { message }
-    let message: String
-}
-enum ActiveAlert: Identifiable {
-    case running(newProject: Project, message: String)
-    var id: String {
-        switch self {
-        case .running(let np, _): return np.id.uuidString
-        }
-    }
-}
-
 // MARK: - Data Models
-struct NoteRow: Identifiable, Codable {
+struct NoteRow: Identifiable, Codable, Equatable {
     var id = UUID()
     var giorno: String
     var orari: String
@@ -92,7 +76,7 @@ struct NoteRow: Identifiable, Codable {
         id     = try c.decode(UUID.self, forKey: .id)
         giorno = try c.decode(String.self, forKey: .giorno)
         orari  = try c.decode(String.self, forKey: .orari)
-        note   = (try? c.decode(String.self, forKey: .note)) ?? ""
+        note   = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
     }
 
     var totalMinutes: Int {
@@ -103,751 +87,1049 @@ struct NoteRow: Identifiable, Codable {
                   let e = minutes(from: String(parts[1])) else {
                 return sum
             }
-            return sum + max(0, e - s)
+            return addingMinutes(sum, max(0, e - s))
         }
     }
     var totalTimeString: String {
-        let h = totalMinutes / 60, m = totalMinutes % 60
-        return "\(h)h \(m)m"
+        minutesString(totalMinutes)
     }
     private func minutes(from str: String) -> Int? {
         let p = str.split(separator: ":")
         guard p.count == 2,
-              let h = Int(p[0]), let m = Int(p[1]) else { return nil }
+              let h = Int(p[0]), let m = Int(p[1]),
+              h >= 0, m >= 0, h <= (Int.max - m) / 60 else { return nil }
         return h*60 + m
     }
 }
 
-struct ProjectLabel: Identifiable, Codable {
+// Evita overflow con valori estremi digitati o importati, senza limitare le ore a 24 o i minuti a 59.
+private func addingMinutes(_ lhs: Int, _ rhs: Int) -> Int {
+    let sum = lhs.addingReportingOverflow(rhs)
+    return sum.overflow ? Int.max : sum.partialValue
+}
+
+private func minutesString(_ minutes: Int) -> String {
+    "\(minutes / 60)h \(minutes % 60)m"
+}
+
+struct ProjectLabel: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
     var color: String
+
+    // Il pallino mantiene la tinta scelta. Il testo deve restare leggibile anche in modalità scura.
+    var titleColor: Color {
+        let tint = UIColor(Color(hex: color))
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard tint.getRed(&r, green: &g, blue: &b, alpha: &a) else { return .primary }
+        let brightness = 0.299 * r + 0.587 * g + 0.114 * b
+        return Color(uiColor: UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            return (dark ? brightness < 0.5 : brightness > 0.65) ? .label : tint
+        })
+    }
 }
 
-class Project: Identifiable, ObservableObject, Codable {
+// MARK: - Date delle note
+
+enum DayIssue: String, Error {
+    case empty = "Data mancante"
+    case missingYear = "Manca l'anno"
+    case invalid = "Data non valida"
+}
+
+enum NoteDay {
+    // Il nome del giorno è facoltativo e non determina la data.
+    private static let pattern = try! NSRegularExpression(
+        pattern: #"^(?:[\p{L}\p{M}.]+[ ,]+)?([0-9]{1,2})\s*/\s*([0-9]{1,2})(?:\s*/\s*([0-9]{4}|[0-9]{2})?)?$"#
+    )
+
+    static var calendar: Calendar { Calendar(identifier: .gregorian) }
+
+    static var allowedDates: ClosedRange<Date> {
+        let cal = calendar
+        let start = cal.date(from: DateComponents(year: 2000, month: 1, day: 1)) ?? .distantPast
+        let end = cal.date(from: DateComponents(year: 2099, month: 12, day: 31, hour: 23, minute: 59, second: 59)) ?? .distantFuture
+        return start...end
+    }
+
+    static func parse(_ text: String) -> Result<Date, DayIssue> {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return .failure(.empty) }
+        guard let match = pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              let day = Range(match.range(at: 1), in: s).flatMap({ Int(s[$0]) }),
+              let month = Range(match.range(at: 2), in: s).flatMap({ Int(s[$0]) })
+        else { return .failure(.invalid) }
+        guard let range = Range(match.range(at: 3), in: s) else { return .failure(.missingYear) }
+        guard let number = Int(s[range]) else { return .failure(.invalid) }
+        let year = s[range].count == 2 ? 2000 + number : number
+        let components = DateComponents(year: year, month: month, day: day)
+        let cal = calendar
+        guard (2000...2099).contains(year), components.isValidDate(in: cal),
+              let date = cal.date(from: components) else { return .failure(.invalid) }
+        return .success(date)
+    }
+
+    static func string(_ date: Date, format: String = "EEEE dd/MM/yy") -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "it_IT")
+        formatter.calendar = calendar
+        formatter.dateFormat = format
+        return formatter.string(from: date).capitalized
+    }
+
+    static func sorted(_ rows: [NoteRow]) -> [NoteRow] {
+        // Mantiene l'ordine tra righe dello stesso giorno e tra le date da riparare.
+        rows.map { (row: $0, day: $0.date ?? .distantPast) }
+            .sorted { $0.day < $1.day }.map(\.row)
+    }
+}
+
+extension NoteRow {
+    var date: Date? { try? NoteDay.parse(giorno).get() }
+    var isEmpty: Bool {
+        [giorno, orari, note].allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+}
+
+struct Project: Identifiable, Codable, Equatable {
     var id = UUID()
-    @Published var name: String
-    @Published var noteRows: [NoteRow]
-    var labelID: UUID? = nil
-
-    enum CodingKeys: CodingKey { case id, name, noteRows, labelID }
-
-    init(name: String) {
-        self.name = name
-        self.noteRows = []
-    }
-    required init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id       = try c.decode(UUID.self,   forKey: .id)
-        name     = try c.decode(String.self, forKey: .name)
-        noteRows = try c.decode([NoteRow].self,
-                                forKey: .noteRows)
-        labelID  = try? c.decode(UUID.self,  forKey: .labelID)
-    }
-    func encode(to e: Encoder) throws {
-        var c = e.container(keyedBy: CodingKeys.self)
-        try c.encode(id,       forKey: .id)
-        try c.encode(name,     forKey: .name)
-        try c.encode(noteRows, forKey: .noteRows)
-        try c.encode(labelID,  forKey: .labelID)
-    }
+    var name: String
+    var noteRows: [NoteRow] = []
+    var labelID: UUID?
+    var archiveYear: Int?
 
     var totalProjectMinutes: Int {
-        noteRows.reduce(0) { $0 + $1.totalMinutes }
+        noteRows.reduce(0) { addingMinutes($0, $1.totalMinutes) }
     }
+
     var totalProjectTimeString: String {
-        let h = totalProjectMinutes / 60, m = totalProjectMinutes % 60
-        return "\(h)h \(m)m"
+        minutesString(totalProjectMinutes)
     }
-    func dateFromGiorno(_ s: String) -> Date? {
-        let fmt = DateFormatter()
-        fmt.locale     = Locale(identifier: "it_IT")
-        fmt.dateFormat = "EEEE dd/MM/yy"
-        return fmt.date(from: s)
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || name.localizedCaseInsensitiveContains(query) || noteRows.contains {
+            $0.note.localizedCaseInsensitiveContains(query) || $0.giorno.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    // Solo per gli archivi precedenti al campo archiveYear.
+    static func legacyYear(_ title: String) -> Int? {
+        let tokens = title.lowercased().split { !$0.isLetter && !$0.isNumber }
+        let months = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno",
+                      "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+        func year(_ token: Substring) -> Int? {
+            guard let n = Int(token) else { return nil }
+            if token.count == 4 && (2000...2099).contains(n) { return n }
+            if token.count == 2 || token.count == 1 { return 2000 + n }
+            return nil
+        }
+        for i in tokens.indices.reversed() where i > 0 {
+            if months.contains(String(tokens[i - 1])), let value = year(tokens[i]) { return value }
+        }
+        if let full = tokens.reversed().first(where: { $0.count == 4 && year($0) != nil }) {
+            return year(full)
+        }
+        guard let last = tokens.last, last.count == 2, last != "00",
+              tokens.dropLast().last != "copia" else { return nil }
+        return year(last)
+    }
+
+    mutating func setLegacyYearIfNeeded() {
+        guard archiveYear == nil else { return }
+        archiveYear = Self.legacyYear(name)
+        if archiveYear == nil {
+            let cal = NoteDay.calendar
+            let years = Set(noteRows.compactMap { $0.date.map { cal.component(.year, from: $0) } })
+            if years.count == 1 { archiveYear = years.first }
+        }
     }
 }
 
-// MARK: - ProjectManager
-class ProjectManager: ObservableObject {
-    @Published var projects: [Project] = []
-    @Published var backupProjects: [Project] = []
-    @Published var labels: [ProjectLabel] = []
+// MARK: - Conteggio ore
 
-    @Published var currentProject: Project? {
-        didSet {
-            if let cp = currentProject {
-                UserDefaults.standard.set(cp.id.uuidString,
-                                          forKey: "lastProjectId")
-            }
-        }
-    }
-    @Published var lockedLabelID: UUID? = nil {
-        didSet {
-            if let l = lockedLabelID {
-                UserDefaults.standard.set(l.uuidString,
-                                          forKey: "lockedLabelID")
-            } else {
-                UserDefaults.standard.removeObject(
-                  forKey: "lockedLabelID")
-            }
-        }
-    }
-    @Published var lockedBackupLabelID: UUID? = nil {
-        didSet {
-            if let l = lockedBackupLabelID {
-                UserDefaults.standard.set(l.uuidString,
-                                          forKey: "lockedBackupLabelID")
-            } else {
-                UserDefaults.standard.removeObject(
-                  forKey: "lockedBackupLabelID")
-            }
-        }
+struct HoursIndex {
+    struct Issue: Identifiable {
+        let projectID: UUID
+        let rowID: UUID
+        let projectName: String
+        let rowNumber: Int
+        let rawDate: String
+        let reason: DayIssue
+        var id: String { "\(projectID)-\(rowID)" }
     }
 
-    /// Toggle sezione Mensilità Passate (salvato e in backup JSON)
-    @Published var pastMonthsVisible: Bool = true {
-        didSet {
-            UserDefaults.standard.set(pastMonthsVisible, forKey: "pastMonthsVisible")
-        }
-    }
-    /// Anni selezionati per filtro Mensilità Passate (1-99 → 2001-2099, salvato e in backup JSON)
-    @Published var selectedBackupYears: Set<Int> = [] {
-        didSet {
-            let arr = Array(selectedBackupYears).map { String($0) }
-            UserDefaults.standard.set(arr, forKey: "selectedBackupYears")
-        }
-    }
-    /// Etichette visibili in Mensilità Passate (vuoto = tutte; salvato e in backup JSON)
-    @Published var visibleBackupLabelIDs: Set<UUID> = [] {
-        didSet {
-            let arr = visibleBackupLabelIDs.map { $0.uuidString }
-            UserDefaults.standard.set(arr, forKey: "visibleBackupLabelIDs")
-        }
-    }
-    /// Etichette visibili in Progetti Correnti (vuoto = tutte; salvato e in backup JSON)
-    @Published var visibleCurrentLabelIDs: Set<UUID> = [] {
-        didSet {
-            let arr = visibleCurrentLabelIDs.map { $0.uuidString }
-            UserDefaults.standard.set(arr, forKey: "visibleCurrentLabelIDs")
-        }
-    }
-    /// Etichette collassate in Progetti Correnti (salvato in UserDefaults)
-    @Published var collapsedCurrentLabelIDs: Set<UUID> = [] {
-        didSet {
-            let arr = collapsedCurrentLabelIDs.map { $0.uuidString }
-            UserDefaults.standard.set(arr, forKey: "collapsedCurrentLabelIDs")
-        }
-    }
-    /// Etichette collassate in Mensilità Passate (salvato in UserDefaults)
-    @Published var collapsedBackupLabelIDs: Set<UUID> = [] {
-        didSet {
-            let arr = collapsedBackupLabelIDs.map { $0.uuidString }
-            UserDefaults.standard.set(arr, forKey: "collapsedBackupLabelIDs")
-        }
-    }
-    /// Impostazione: pulsante giallo include etichette collassate
-    @Published var cycleIncludesCollapsedLabels: Bool = true {
-        didSet {
-            UserDefaults.standard.set(cycleIncludesCollapsedLabels,
-                                      forKey: "cycleIncludesCollapsedLabels")
-        }
-    }
+    private var days: [Date: [UUID?: Int]] = [:]
+    private(set) var issues: [Issue] = []
 
-    let projectsFileName    = "projects.json"
-    let backupOrderFileName = "backupOrder.json"
-
-    init() {
-        loadProjects()
-        loadBackupProjects()
-        loadBackupOrder()
-        loadLabels()
-
-        if let s = UserDefaults.standard.string(
-           forKey: "lockedLabelID"),
-           let u = UUID(uuidString: s)
-        {
-            lockedLabelID = u
-        }
-        if let s = UserDefaults.standard.string(
-           forKey: "lockedBackupLabelID"),
-           let u = UUID(uuidString: s)
-        {
-            lockedBackupLabelID = u
-        }
-
-        pastMonthsVisible = UserDefaults.standard.object(forKey: "pastMonthsVisible") as? Bool ?? true
-        if let arr = UserDefaults.standard.array(forKey: "selectedBackupYears") as? [String] {
-            selectedBackupYears = Set(arr.compactMap { Int($0) })
-        }
-        if let arr = UserDefaults.standard.array(forKey: "visibleBackupLabelIDs") as? [String] {
-            visibleBackupLabelIDs = Set(arr.compactMap { UUID(uuidString: $0) })
-        }
-        if let arr = UserDefaults.standard.array(forKey: "visibleCurrentLabelIDs") as? [String] {
-            visibleCurrentLabelIDs = Set(arr.compactMap { UUID(uuidString: $0) })
-        }
-        if let arr = UserDefaults.standard.array(forKey: "collapsedCurrentLabelIDs") as? [String] {
-            collapsedCurrentLabelIDs = Set(arr.compactMap { UUID(uuidString: $0) })
-        }
-        if let arr = UserDefaults.standard.array(forKey: "collapsedBackupLabelIDs") as? [String] {
-            collapsedBackupLabelIDs = Set(arr.compactMap { UUID(uuidString: $0) })
-        }
-        cycleIncludesCollapsedLabels = UserDefaults.standard.object(forKey: "cycleIncludesCollapsedLabels") as? Bool ?? true
-
-        if let lastId = UserDefaults.standard.string(
-           forKey: "lastProjectId"),
-           let uuid = UUID(uuidString: lastId)
-        {
-            if let p = projects.first(where: { $0.id == uuid }) {
-                currentProject = p
-            } else if let b = backupProjects.first(where: {
-                          $0.id == uuid }) {
-                currentProject = b
-            } else {
-                currentProject = projects.first
-            }
-        } else {
-            currentProject = projects.first
-        }
-
-        if projects.isEmpty {
-            currentProject = nil
-            saveProjects()
-        }
-
-        cleanupEmptyLock()
-    }
-
-    // MARK: Projects
-    func addProject(name: String) {
-        let p = Project(name: name)
-        projects.append(p)
-        currentProject = p
-        saveProjects()
-        cleanupEmptyLock()
-        objectWillChange.send()
-        postCycleNotification()
-    }
-    func renameProject(project: Project, newName: String) {
-        project.name = newName
-        saveProjects()
-        cleanupEmptyLock()
-        objectWillChange.send()
-        postCycleNotification()
-    }
-    func deleteProject(project: Project) {
-        if let i = projects.firstIndex(where: { $0.id == project.id }) {
-            projects.remove(at: i)
-            if currentProject?.id == project.id {
-                currentProject = projects.first
-            }
-            saveProjects()
-            cleanupEmptyLock()
-            objectWillChange.send()
-            postCycleNotification()
-        }
-    }
-
-    // MARK: Backup
-    func deleteBackupProject(project: Project) {
-        let url = getURLForBackup(project: project)
-        try? FileManager.default.removeItem(at: url)
-        if let i = backupProjects.firstIndex(where: {
-           $0.id == project.id }) {
-            backupProjects.remove(at: i)
-            saveBackupOrder()
-            saveBackupProjects()
-            cleanupEmptyLock()
-            objectWillChange.send()
-        }
-    }
-    func isProjectRunning(_ project: Project) -> Bool {
-        project.noteRows.last?.orari.hasSuffix("-") ?? false
-    }
-    func getProjectsFileURL() -> URL {
-        FileManager.default
-          .urls(for: .documentDirectory, in: .userDomainMask)[0]
-          .appendingPathComponent(projectsFileName)
-    }
-    func saveProjects() {
-        do {
-            let d = try JSONEncoder().encode(projects)
-            try d.write(to: getProjectsFileURL())
-        } catch {
-            print("Error saving projects:", error)
-        }
-    }
-    func loadProjects() {
-        let url = getProjectsFileURL()
-        if let d = try? Data(contentsOf: url),
-           let arr = try? JSONDecoder().decode([Project].self,
-                                               from: d)
-        {
-            projects = arr
-        }
-    }
-    func getURLForBackup(project: Project) -> URL {
-        FileManager.default
-          .urls(for: .documentDirectory, in: .userDomainMask)[0]
-          .appendingPathComponent("\(project.name).json")
-    }
-    func backupCurrentProjectIfNeeded(
-      _ project: Project,
-      currentDate: Date,
-      currentGiorno: String
-    ) {
-        guard let last = project.noteRows.last,
-              last.giorno != currentGiorno,
-              let d = project.dateFromGiorno(last.giorno)
-        else { return }
-
-        let cal = Calendar.current
-        if cal.component(.month, from: d) !=
-           cal.component(.month, from: currentDate)
-        {
-            let fmt = DateFormatter()
-            fmt.locale     = Locale(identifier: "it_IT")
-            fmt.dateFormat = "LLLL"
-            let m = fmt.string(from: d).capitalized
-            let y = String(cal.component(.year, from: d) % 100)
-            let name = "\(project.name) \(m) \(y)"
-            let backup = Project(name: name)
-            backup.noteRows = project.noteRows
-            backup.labelID = project.labelID
-
-            let url = getURLForBackup(project: backup)
-            do {
-                let d = try JSONEncoder().encode(backup)
-                try d.write(to: url)
-            } catch {
-                print("Errore backup:", error)
-            }
-            loadBackupProjects()
-            saveBackupOrder()
-            project.noteRows.removeAll()
-            saveProjects()
-        }
-    }
-    func loadBackupProjects() {
-        backupProjects = []
-        let docs = FileManager.default
-                   .urls(for: .documentDirectory, in: .userDomainMask)[0]
-        if let files = try? FileManager.default.contentsOfDirectory(
-                             at: docs,
-                             includingPropertiesForKeys: nil)
-        {
-            for file in files {
-                if file.lastPathComponent != projectsFileName
-                   && file.lastPathComponent != backupOrderFileName
-                   && file.pathExtension == "json"
-                {
-                    if let p = try? JSONDecoder().decode(Project.self,
-                                                         from: Data(contentsOf: file))
-                    {
-                        backupProjects.append(p)
-                    }
+    init(projects: [Project]) {
+        for project in projects {
+            for (index, row) in project.noteRows.enumerated() where !row.isEmpty {
+                switch NoteDay.parse(row.giorno) {
+                case .failure(let reason):
+                    issues.append(Issue(projectID: project.id, rowID: row.id, projectName: project.name,
+                                        rowNumber: index + 1, rawDate: row.giorno, reason: reason))
+                case .success(let day):
+                    let current = days[day]?[project.labelID] ?? 0
+                    days[day, default: [:]][project.labelID] = addingMinutes(current, row.totalMinutes)
                 }
             }
         }
     }
-    func saveBackupOrder() {
-        let order = backupProjects.map { $0.id.uuidString }
-        let url = FileManager.default
-                  .urls(for: .documentDirectory, in: .userDomainMask)[0]
-                  .appendingPathComponent(backupOrderFileName)
-        if let d = try? JSONEncoder().encode(order) {
-            try? d.write(to: url)
+
+    func totals(from: Date, to: Date) -> [UUID?: Int] {
+        let cal = NoteDay.calendar
+        let range = cal.startOfDay(for: min(from, to))...cal.startOfDay(for: max(from, to))
+        var minutes: [UUID?: Int] = [:]
+        for (day, labels) in days where range.contains(day) {
+            for (label, value) in labels { minutes[label] = addingMinutes(minutes[label] ?? 0, value) }
         }
+        return minutes
     }
-    func loadBackupOrder() {
-        let url = FileManager.default
-                  .urls(for: .documentDirectory, in: .userDomainMask)[0]
-                  .appendingPathComponent(backupOrderFileName)
-        if let d = try? Data(contentsOf: url),
-           let order = try? JSONDecoder().decode([String].self,
-                                                 from: d)
-        {
-            var ordered: [Project] = []
-            for idStr in order {
-                if let uuid = UUID(uuidString: idStr),
-                   let proj = backupProjects.first(where: { $0.id == uuid })
-                {
-                    ordered.append(proj)
-                }
-            }
-            for p in backupProjects where
-                !ordered.contains(where: { $0.id == p.id })
-            {
-                ordered.append(p)
-            }
-            backupProjects = ordered
-        }
+}
+
+// MARK: - Dati e compatibilità con i backup JSON
+
+struct StoreError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct ProjectPreferences: Codable, Equatable {
+    var lockedLabelID: UUID?
+    var lockedBackupLabelID: UUID?
+    var pastMonthsVisible = true
+    var selectedBackupYears: Set<Int> = []
+    var hiddenBackupLabelIDs: Set<UUID> = []
+    var hiddenCurrentLabelIDs: Set<UUID> = []
+    var collapsedCurrentLabelIDs: Set<UUID> = []
+    var collapsedBackupLabelIDs: Set<UUID> = []
+    var cycleIncludesCollapsedLabels = true
+
+    init() {}
+
+    // Nella vecchia versione l'elenco vuoto delle visibili significava "tutte".
+    // Salvando le nascoste si può deselezionare anche l'ultima etichetta.
+    static func hiddenIDs(legacyVisible: Set<UUID>, labels: [ProjectLabel]) -> Set<UUID> {
+        let all = Set(labels.map(\.id))
+        let visible = all.intersection(legacyVisible)
+        return visible.isEmpty ? [] : all.subtracting(visible)
     }
-    func saveBackupProjects() {
-        let docs = FileManager.default
-                   .urls(for: .documentDirectory, in: .userDomainMask)[0]
-        if let files = try? FileManager.default.contentsOfDirectory(
-                             at: docs,
-                             includingPropertiesForKeys: nil)
-        {
-            for file in files {
-                if file.pathExtension == "json"
-                   && file.lastPathComponent != projectsFileName
-                   && file.lastPathComponent != "labels.json"
-                   && file.lastPathComponent != backupOrderFileName
-                {
-                    try? FileManager.default.removeItem(at: file)
-                }
-            }
+
+    init(legacy defaults: UserDefaults, labels: [ProjectLabel]) {
+        func ids(_ key: String) -> Set<UUID> {
+            Set((defaults.stringArray(forKey: key) ?? []).compactMap(UUID.init(uuidString:)))
         }
-        for p in backupProjects {
-            let url = getURLForBackup(project: p)
-            if let d = try? JSONEncoder().encode(p) {
-                try? d.write(to: url)
+        lockedLabelID = defaults.string(forKey: "lockedLabelID").flatMap(UUID.init(uuidString:))
+        lockedBackupLabelID = defaults.string(forKey: "lockedBackupLabelID").flatMap(UUID.init(uuidString:))
+        pastMonthsVisible = defaults.object(forKey: "pastMonthsVisible") as? Bool ?? true
+        selectedBackupYears = Set((defaults.stringArray(forKey: "selectedBackupYears") ?? []).compactMap(Int.init))
+        hiddenBackupLabelIDs = Self.hiddenIDs(legacyVisible: ids("visibleBackupLabelIDs"), labels: labels)
+        hiddenCurrentLabelIDs = Self.hiddenIDs(legacyVisible: ids("visibleCurrentLabelIDs"), labels: labels)
+        collapsedCurrentLabelIDs = ids("collapsedCurrentLabelIDs")
+        collapsedBackupLabelIDs = ids("collapsedBackupLabelIDs")
+        cycleIncludesCollapsedLabels = defaults.object(forKey: "cycleIncludesCollapsedLabels") as? Bool ?? true
+    }
+}
+
+struct ProjectLibrary: Codable, Equatable {
+    var projects: [Project] = []
+    var backupProjects: [Project] = []
+    var labels: [ProjectLabel] = []
+    var preferences = ProjectPreferences()
+
+    init() {}
+
+    // La condivisione JSON mantiene le vecchie chiavi al primo livello.
+    enum CodingKeys: String, CodingKey {
+        case projects, backupProjects, labels, lockedLabelID, lockedBackupLabelID
+        case pastMonthsVisible, selectedBackupYears, visibleBackupLabelIDs, visibleCurrentLabelIDs
+        case hiddenBackupLabelIDs, hiddenCurrentLabelIDs
+        case collapsedCurrentLabelIDs, collapsedBackupLabelIDs, cycleIncludesCollapsedLabels
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projects = try c.decode([Project].self, forKey: .projects)
+        backupProjects = try c.decode([Project].self, forKey: .backupProjects)
+        labels = try c.decode([ProjectLabel].self, forKey: .labels)
+        preferences.lockedLabelID = try c.decodeIfPresent(UUID.self, forKey: .lockedLabelID)
+        preferences.lockedBackupLabelID = try c.decodeIfPresent(UUID.self, forKey: .lockedBackupLabelID)
+        preferences.pastMonthsVisible = try c.decodeIfPresent(Bool.self, forKey: .pastMonthsVisible) ?? true
+        preferences.selectedBackupYears = try c.decodeIfPresent(Set<Int>.self, forKey: .selectedBackupYears) ?? []
+        func hidden(_ key: CodingKeys, legacy: CodingKeys) throws -> Set<UUID> {
+            if let ids = try c.decodeIfPresent(Set<UUID>.self, forKey: key) { return ids }
+            let visible = try c.decodeIfPresent(Set<UUID>.self, forKey: legacy) ?? []
+            return ProjectPreferences.hiddenIDs(legacyVisible: visible, labels: labels)
+        }
+        preferences.hiddenBackupLabelIDs = try hidden(.hiddenBackupLabelIDs, legacy: .visibleBackupLabelIDs)
+        preferences.hiddenCurrentLabelIDs = try hidden(.hiddenCurrentLabelIDs, legacy: .visibleCurrentLabelIDs)
+        preferences.collapsedCurrentLabelIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .collapsedCurrentLabelIDs) ?? []
+        preferences.collapsedBackupLabelIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .collapsedBackupLabelIDs) ?? []
+        preferences.cycleIncludesCollapsedLabels = try c.decodeIfPresent(Bool.self, forKey: .cycleIncludesCollapsedLabels) ?? true
+        try prepareForImport()
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(projects, forKey: .projects)
+        try c.encode(backupProjects, forKey: .backupProjects)
+        try c.encode(labels, forKey: .labels)
+        let all = Set(labels.map(\.id))
+        try c.encode(all.subtracting(preferences.hiddenBackupLabelIDs), forKey: .visibleBackupLabelIDs)
+        try c.encode(all.subtracting(preferences.hiddenCurrentLabelIDs), forKey: .visibleCurrentLabelIDs)
+        try preferences.encode(to: encoder)
+    }
+
+    mutating func prepareForImport() throws {
+        for i in backupProjects.indices { backupProjects[i].setLegacyYearIfNeeded() }
+        try validate()
+        cleanPreferences()
+    }
+
+    func validate(reusing existing: [UUID: Project] = [:]) throws {
+        let all = projects + backupProjects
+        guard Set(all.map(\.id)).count == all.count, Set(labels.map(\.id)).count == labels.count else {
+            throw StoreError("Il file contiene identificatori duplicati di progetti o etichette.")
+        }
+        let labelIDs = Set(labels.map(\.id))
+        for project in all {
+            if let label = project.labelID, !labelIDs.contains(label) {
+                throw StoreError("Etichetta mancante per «\(project.name)».")
+            }
+            if existing[project.id] == project { continue }
+            guard Set(project.noteRows.map(\.id)).count == project.noteRows.count else {
+                throw StoreError("Righe duplicate nel progetto «\(project.name)».")
+            }
+            if let year = project.archiveYear, !(2000...2099).contains(year) {
+                throw StoreError("Anno di archivio non valido per «\(project.name)».")
             }
         }
     }
 
-    // MARK: Labels
-    func addLabel(title: String, color: String) {
-        let l = ProjectLabel(title: title, color: color)
-        labels.append(l)
-        visibleBackupLabelIDs.insert(l.id)
-        visibleCurrentLabelIDs.insert(l.id)
-        saveLabels()
-        cleanupEmptyLock()
-        objectWillChange.send()
-        postCycleNotification()
-    }
-    func renameLabel(label: ProjectLabel, newTitle: String) {
-        if let i = labels.firstIndex(where: { $0.id == label.id }) {
-            labels[i].title = newTitle
-            saveLabels()
-            cleanupEmptyLock()
-            objectWillChange.send()
-            postCycleNotification()
+    mutating func cleanPreferences() {
+        let ids = Set(labels.map(\.id))
+        preferences.hiddenCurrentLabelIDs.formIntersection(ids)
+        preferences.hiddenBackupLabelIDs.formIntersection(ids)
+        preferences.collapsedCurrentLabelIDs.formIntersection(ids)
+        preferences.collapsedBackupLabelIDs.formIntersection(ids)
+        let years = preferences.selectedBackupYears.map { (1...99).contains($0) ? 2000 + $0 : $0 }
+        preferences.selectedBackupYears = Set(years).intersection(backupProjects.compactMap(\.archiveYear))
+        if let id = preferences.lockedLabelID, !canLock(id, backup: false) {
+            preferences.lockedLabelID = nil
         }
-    }
-    func deleteLabel(label: ProjectLabel) {
-        labels.removeAll(where: { $0.id == label.id })
-        for p in projects where p.labelID == label.id { p.labelID = nil }
-        for p in backupProjects where p.labelID == label.id { p.labelID = nil }
-        collapsedCurrentLabelIDs.remove(label.id)
-        collapsedBackupLabelIDs.remove(label.id)
-        saveLabels()
-        saveProjects()
-        saveBackupOrder()
-        saveBackupProjects()
-        cleanupEmptyLock()
-        objectWillChange.send()
-        postCycleNotification()
-    }
-    func saveLabels() {
-        let url = FileManager.default
-                   .urls(for: .documentDirectory, in: .userDomainMask)[0]
-                   .appendingPathComponent("labels.json")
-        if let d = try? JSONEncoder().encode(labels) {
-            try? d.write(to: url)
-        }
-    }
-    func loadLabels() {
-        let url = FileManager.default
-                   .urls(for: .documentDirectory, in: .userDomainMask)[0]
-                   .appendingPathComponent("labels.json")
-        if let d = try? Data(contentsOf: url),
-           let arr = try? JSONDecoder().decode([ProjectLabel].self,
-                                                from: d)
-        {
-            labels = arr
+        if let id = preferences.lockedBackupLabelID, !canLock(id, backup: true) {
+            preferences.lockedBackupLabelID = nil
         }
     }
 
-    // MARK: Reordering
-    func moveProjects(forLabel labelID: UUID?,
-                      indices: IndexSet, newOffset: Int)
-    {
-        var g = projects.filter { $0.labelID == labelID }
-        g.move(fromOffsets: indices, toOffset: newOffset)
-        projects.removeAll { $0.labelID == labelID }
-        projects.append(contentsOf: g)
-        saveProjects()
-        cleanupEmptyLock()
-        objectWillChange.send()
-    }
-    func moveBackupProjects(forLabel labelID: UUID?,
-                            indices: IndexSet, newOffset: Int)
-    {
-        var g = backupProjects.filter { $0.labelID == labelID }
-        g.move(fromOffsets: indices, toOffset: newOffset)
-        backupProjects.removeAll { $0.labelID == labelID }
-        backupProjects.append(contentsOf: g)
-        saveBackupOrder()
-        saveBackupProjects()
-        cleanupEmptyLock()
-        objectWillChange.send()
+    func isVisible(_ project: Project, backup: Bool) -> Bool {
+        if backup {
+            guard preferences.pastMonthsVisible else { return false }
+            if !preferences.selectedBackupYears.isEmpty {
+                guard let year = project.archiveYear, preferences.selectedBackupYears.contains(year)
+                else { return false }
+            }
+        }
+        guard let id = project.labelID else { return true }
+        let hidden = backup ? preferences.hiddenBackupLabelIDs : preferences.hiddenCurrentLabelIDs
+        return !hidden.contains(id)
     }
 
-    // MARK: Exports
-    struct ExportData: Codable {
-        let projects: [Project]
-        let backupProjects: [Project]
-        let labels: [ProjectLabel]
-        let lockedLabelID: String?
-        let lockedBackupLabelID: String?
-        let pastMonthsVisible: Bool?
-        let selectedBackupYears: [Int]?
-        let visibleBackupLabelIDs: [String]?
-        let visibleCurrentLabelIDs: [String]?
+    func includesInCycle(_ label: UUID?, backup: Bool) -> Bool {
+        guard let label, !preferences.cycleIncludesCollapsedLabels else { return true }
+        let collapsed = backup ? preferences.collapsedBackupLabelIDs : preferences.collapsedCurrentLabelIDs
+        return !collapsed.contains(label)
     }
-    func getExportURL() -> URL? {
-        let d = ExportData(
-          projects: projects,
-          backupProjects: backupProjects,
-          labels: labels,
-          lockedLabelID: lockedLabelID?.uuidString,
-          lockedBackupLabelID: lockedBackupLabelID?.uuidString,
-          pastMonthsVisible: pastMonthsVisible,
-          selectedBackupYears: Array(selectedBackupYears),
-          visibleBackupLabelIDs: visibleBackupLabelIDs.map { $0.uuidString },
-          visibleCurrentLabelIDs: visibleCurrentLabelIDs.map { $0.uuidString })
-        if let data = try? JSONEncoder().encode(d) {
-            let url = FileManager.default.temporaryDirectory
-                      .appendingPathComponent("MonteOreExport.json")
-            try? data.write(to: url)
-            return url
+
+    func canLock(_ label: UUID, backup: Bool) -> Bool {
+        guard includesInCycle(label, backup: backup) else { return false }
+        return (backup ? backupProjects : projects).contains {
+            $0.labelID == label && isVisible($0, backup: backup)
+        }
+    }
+}
+
+// MARK: - Salvataggio locale
+
+/// Ogni versione di un progetto è immutabile. Il solo punto di commit è la
+/// sostituzione atomica dell'indice, anche per spostamenti, archivi e import.
+final class LibraryStore {
+    struct Entry: Codable, Hashable {
+        let id: UUID
+        let version: UUID
+    }
+
+    struct Index: Codable, Equatable {
+        var generation = UUID()
+        var importCopy: UUID?
+        var current: [Entry]
+        var archived: [Entry]
+        var labels: [ProjectLabel]
+        var preferences: ProjectPreferences
+
+        var entries: [Entry] { current + archived }
+    }
+
+    let documents: URL
+    private let defaults: UserDefaults
+    private let files = FileManager.default
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+    private var active: Index?
+    private var directory: URL { documents.appendingPathComponent("MonteOre-v2", isDirectory: true) }
+    private var indexURL: URL { directory.appendingPathComponent("indice.json") }
+    private var previousURL: URL { directory.appendingPathComponent("precedente.json") }
+    private func importURL(_ id: UUID) -> URL {
+        directory.appendingPathComponent("prima-importazione-\(id.uuidString).json")
+    }
+
+    // Anche se un progetto non si apre, l'indice può ancora indicare una copia utilizzabile.
+    private var importCopyID: UUID? {
+        if let active { return active.importCopy }
+        for url in [indexURL, previousURL] where files.fileExists(atPath: url.path) {
+            if let index = try? read(Index.self, at: url), let id = index.importCopy,
+               files.fileExists(atPath: importURL(id).path) { return id }
         }
         return nil
     }
 
-    /// CSV export now uses displayed order and is named MonteoreCSV.txt
-    /// Genera un file CSV formattato secondo le specifiche:
-    /// — riga di intestazione: NomeProgetto,,,,TotMonteOrarioProgetto
-    /// — righe successive: Data,TotMonteOrarioGiorno,Orari,Note
-    /// Se `labelFilter` è non-nil, esporta solo i progetti (correnti e mensilità passate)
-    /// che hanno labelID == labelFilter.
-    func getCSVExportURL(labelFilter: UUID? = nil) -> URL? {
-        let url = FileManager.default.temporaryDirectory
-                   .appendingPathComponent("MonteoreCSV.txt")
-        var txt = ""
+    var hasImportCopy: Bool { importCopyID != nil }
 
-        // — Progetti Correnti
-        let current = labelFilter == nil
-            ? projects
-            : projects.filter { $0.labelID == labelFilter }
-        for p in current {
-            // 1) intestazione progetto
-            let projectName = p.name.replacingOccurrences(of: ",", with: " ")
-            txt += "\(projectName),\(p.totalProjectTimeString)\n"
+    func readImportCopy() throws -> ProjectLibrary {
+        guard let id = importCopyID else {
+            throw StoreError("Nessuna copia precedente all'importazione.")
+        }
+        return try read(ProjectLibrary.self, at: importURL(id))
+    }
+    var hasPrevious: Bool { files.fileExists(atPath: previousURL.path) }
 
-            // 2) righe dei giorni
-            for r in p.noteRows {
-                let day      = r.giorno
-                let total    = r.totalTimeString
-                let intervals = r.orari
-                // sostituisco virgole in note con trattini
-                let noteSafe = r.note.replacingOccurrences(of: ",", with: "-")
-                txt += "\(day),,\(total),\(intervals),\(noteSafe)\n"
+    init(documents: URL, defaults: UserDefaults) {
+        self.documents = documents
+        self.defaults = defaults
+    }
+
+    private func url(for entry: Entry) -> URL {
+        directory.appendingPathComponent("\(entry.id.uuidString)-\(entry.version.uuidString).json")
+    }
+
+    private func read<T: Decodable>(_ type: T.Type, at url: URL) throws -> T {
+        do {
+            return try decoder.decode(type, from: Data(contentsOf: url))
+        } catch {
+            throw StoreError("Impossibile leggere \(url.lastPathComponent). \(error.localizedDescription)")
+        }
+    }
+
+    private func readLibrary(_ index: Index) throws -> ProjectLibrary {
+        func load(_ entry: Entry) throws -> Project {
+            let item = try read(Project.self, at: url(for: entry))
+            guard item.id == entry.id else { throw StoreError("Progetto non corrispondente all'indice.") }
+            return item
+        }
+        var result = ProjectLibrary()
+        result.projects = try index.current.map(load)
+        result.backupProjects = try index.archived.map(load)
+        result.labels = index.labels
+        result.preferences = index.preferences
+        try result.validate()
+        return result
+    }
+
+    func open() throws -> ProjectLibrary {
+        active = nil
+        let contents = try files.contentsOfDirectory(at: documents, includingPropertiesForKeys: nil)
+        if contents.contains(directory) || files.fileExists(atPath: directory.path) {
+            let names = try files.contentsOfDirectory(atPath: directory.path)
+            if names.contains(indexURL.lastPathComponent) {
+                let index = try read(Index.self, at: indexURL)
+                let library = try readLibrary(index)
+                active = index
+                return library
             }
-            txt += "\n"
+            if names.contains(previousURL.lastPathComponent) || defaults.bool(forKey: "libraryMigrated") {
+                throw StoreError("Indice dei progetti mancante.")
+            }
+        } else if defaults.bool(forKey: "libraryMigrated") {
+            throw StoreError("Cartella dei progetti mancante.")
         }
 
-        // — Mensilità Passate
-        txt += "=== Mensilità Passate ===\n"
-        let backups = labelFilter == nil
-            ? displayedBackupProjects()
-            : displayedBackupProjects().filter { $0.labelID == labelFilter }
-        for p in backups {
-            let projectName = p.name.replacingOccurrences(of: ",", with: " ")
-            txt += "\(projectName),\(p.totalProjectTimeString)\n"
-            for r in p.noteRows {
-                let day       = r.giorno
-                let total     = r.totalTimeString
-                let intervals = r.orari
-                let noteSafe  = r.note.replacingOccurrences(of: ",", with: "-")
-                txt += "\(day),,\(total),\(intervals),\(noteSafe)\n"
+        // I file delle versioni precedenti rimangono intatti anche dopo la migrazione.
+        var library = ProjectLibrary()
+        var order: [UUID] = []
+        for url in contents where url.pathExtension.lowercased() == "json" {
+            switch url.lastPathComponent {
+            case "projects.json":
+                library.projects = try read([Project].self, at: url)
+            case "labels.json":
+                library.labels = try read([ProjectLabel].self, at: url)
+            case "backupOrder.json":
+                order = try read([UUID].self, at: url)
+            default:
+                library.backupProjects.append(try read(Project.self, at: url))
             }
-            txt += "\n"
+        }
+        library.preferences = ProjectPreferences(legacy: defaults, labels: library.labels)
+        let positions = Dictionary(order.enumerated().map { ($0.element, $0.offset) },
+                                   uniquingKeysWith: min)
+        library.backupProjects.sort {
+            (positions[$0.id] ?? Int.max) < (positions[$1.id] ?? Int.max)
+        }
+        try library.prepareForImport()
+        try save(library, replacing: ProjectLibrary())
+        return library
+    }
+
+    func save(_ library: ProjectLibrary, replacing old: ProjectLibrary, importing: Bool = false) throws {
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let active {
+            guard try read(Index.self, at: indexURL) == active else {
+                throw StoreError("L'archivio è cambiato. Riapri l'app prima di continuare.")
+            }
+        } else if files.fileExists(atPath: indexURL.path) {
+            throw StoreError("Archivio già presente. Riapri l'app.")
+        }
+        let prior = Dictionary(uniqueKeysWithValues: (old.projects + old.backupProjects).map { ($0.id, $0) })
+        try library.validate(reusing: prior)
+        let versions = Dictionary(uniqueKeysWithValues: (active?.entries ?? []).map { ($0.id, $0) })
+        var created: [URL] = []
+        func stage(_ project: Project) throws -> Entry {
+            if let entry = versions[project.id], prior[project.id] == project {
+                return entry
+            }
+            let entry = Entry(id: project.id, version: UUID())
+            let destination = url(for: entry)
+            let data = try encoder.encode(project)
+            try data.write(to: destination, options: .atomic)
+            created.append(destination)
+            guard try read(Project.self, at: destination) == project else {
+                throw StoreError("Verifica del progetto «\(project.name)» non riuscita.")
+            }
+            return entry
         }
 
         do {
-            try txt.write(to: url, atomically: true, encoding: .utf8)
-            return url
+            let copyID = importing ? UUID() : active?.importCopy
+            let index = try Index(importCopy: copyID, current: library.projects.map(stage),
+                                  archived: library.backupProjects.map(stage),
+                                  labels: library.labels, preferences: library.preferences)
+            let data = try encoder.encode(index)
+            guard try decoder.decode(Index.self, from: data) == index else {
+                throw StoreError("Verifica dell'indice non riuscita.")
+            }
+            let expired = hasPrevious ? try? read(Index.self, at: previousURL) : nil
+            if importing, let copyID {
+                let destination = importURL(copyID)
+                created.append(destination)
+                try writeBackup(old, to: destination)
+            }
+            if let active {
+                try encoder.encode(active).write(to: previousURL, options: .atomic)
+            }
+            try data.write(to: indexURL, options: .atomic)
+            let retained = Set(index.entries + (active?.entries ?? []))
+            if let id = expired?.importCopy, id != index.importCopy, id != active?.importCopy {
+                try? files.removeItem(at: importURL(id))
+            }
+            self.active = index
+            defaults.set(true, forKey: "libraryMigrated")
+            // Eliminare solo versioni note, dopo il commit e mai file della vecchia app.
+            for entry in expired?.entries ?? [] where !retained.contains(entry) {
+                try? files.removeItem(at: url(for: entry))
+            }
         } catch {
-            print("Errore esportazione CSV:", error)
-            return nil
+            for file in created { try? files.removeItem(at: file) }
+            throw error
         }
     }
 
-    // MARK: Display Helpers
-    /// Estrae anno da titolo backup: ultimo numero 1-99 → 2001-2099,
-    /// oppure ultimo numero a 4 cifre 2000-2099
-    static func yearFromBackupTitle(_ name: String) -> Int? {
-        var lastYear: Int? = nil
-        var buffer = ""
-
-        func flushBuffer() {
-            guard !buffer.isEmpty else { return }
-            if buffer.count == 4,
-               let val = Int(buffer),
-               val >= 2000, val <= 2099
-            {
-                lastYear = val
-            } else if buffer.count <= 2,
-                      let val = Int(buffer),
-                      val >= 1, val <= 99
-            {
-                lastYear = 2000 + val
-            }
-            buffer = ""
+    /// Solo dopo conferma esplicita, conserva l'indice guasto per il recupero.
+    func recover(using backup: ProjectLibrary? = nil) throws -> ProjectLibrary {
+        var library = try backup ?? readLibrary(read(Index.self, at: previousURL))
+        try library.prepareForImport()
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let damaged = directory.appendingPathComponent("indice-originale-\(UUID()).json")
+        if files.fileExists(atPath: indexURL.path) {
+            try files.copyItem(at: indexURL, to: damaged)
         }
-
-        for c in name {
-            if c.isNumber {
-                buffer.append(c)
-            } else {
-                flushBuffer()
-            }
+        let index = try stageRecovery(library, importCopy: importCopyID)
+        try encoder.encode(index).write(to: indexURL, options: .atomic)
+        active = index
+        defaults.set(true, forKey: "libraryMigrated")
+        // Il prossimo salvataggio non deve raccogliere file del vecchio archivio
+        // come se fossero versioni scadute della libreria ripristinata.
+        if hasPrevious {
+            let original = directory.appendingPathComponent("precedente-originale-\(UUID()).json")
+            try? files.moveItem(at: previousURL, to: original)
         }
-        flushBuffer()
-        return lastYear
-    }
-    /// Anni presenti nei titoli delle mensilità passate (per filtro Anni mostrati)
-    func availableBackupYears() -> [Int] {
-        var years: Set<Int> = []
-        for p in backupProjects {
-            if let y = Self.yearFromBackupTitle(p.name) { years.insert(y) }
-        }
-        return years.sorted()
+        return library
     }
 
-    func displayedCurrentProjects() -> [Project] {
-        let visible = visibleCurrentLabelIDs
-        var list: [Project] = []
-        list.append(contentsOf: projects.filter { $0.labelID == nil })
-        for label in labels {
-            if visible.isEmpty || visible.contains(label.id) {
-                list.append(contentsOf: projects.filter { $0.labelID == label.id })
-            }
+    private func stageRecovery(_ library: ProjectLibrary, importCopy: UUID?) throws -> Index {
+        var created: [URL] = []
+        func store(_ project: Project) throws -> Entry {
+            let entry = Entry(id: project.id, version: UUID())
+            let file = url(for: entry)
+            try encoder.encode(project).write(to: file, options: .atomic)
+            created.append(file)
+            return entry
         }
-        return list
-    }
-    func displayedBackupProjects() -> [Project] {
-    guard pastMonthsVisible else { return [] }
-    let years = selectedBackupYears
-    let visible = visibleBackupLabelIDs
-    
-    func include(_ p: Project) -> Bool {
-        // Se selectedBackupYears è vuoto, mostra tutto
-        // Se non è vuoto, mostra solo se il progetto ha un anno valido E è nella selezione
-        let yearOk: Bool
-        if years.isEmpty {
-            yearOk = true
-        } else {
-            if let year = Self.yearFromBackupTitle(p.name) {
-                yearOk = years.contains(year)
-            } else {
-                // Progetti senza numero nel nome → mostra sempre
-                yearOk = true
-            }
-        }
-        
-        let labelOk = p.labelID == nil || visible.isEmpty || visible.contains(p.labelID!)
-        return yearOk && labelOk
-    }
-    
-    var list: [Project] = []
-    list.append(contentsOf: backupProjects.filter { $0.labelID == nil && include($0) })
-    for label in labels {
-        if visible.isEmpty || visible.contains(label.id) {
-            list.append(contentsOf: backupProjects.filter { $0.labelID == label.id && include($0) })
+        do {
+            let index = try Index(importCopy: importCopy, current: library.projects.map(store),
+                                  archived: library.backupProjects.map(store),
+                                  labels: library.labels, preferences: library.preferences)
+            guard try readLibrary(index) == library else { throw StoreError("Verifica del recupero non riuscita.") }
+            return index
+        } catch {
+            for file in created { try? files.removeItem(at: file) }
+            throw error
         }
     }
-    return list
+
+    func writeBackup(_ library: ProjectLibrary, to url: URL) throws {
+        let data = try encoder.encode(library)
+        guard try decoder.decode(ProjectLibrary.self, from: data) == library else {
+            throw StoreError("Verifica del backup non riuscita.")
+        }
+        try data.write(to: url, options: .atomic)
+        guard try Data(contentsOf: url) == data else { throw StoreError("Backup incompleto.") }
+    }
 }
 
-    // MARK: Helpers
-    func moveRow(_ row: NoteRow, from source: Project, to target: Project) -> Bool {
-        guard source.id != target.id else { return false }
-        if target.noteRows.contains(where: { $0.id == row.id }) { return false }
+// MARK: - Gestione progetti
 
-        target.noteRows.append(row)
-        let appended = target.noteRows.contains(where: { $0.id == row.id })
-        guard appended else { return false }
+final class ProjectManager: ObservableObject {
+    @Published private(set) var library = ProjectLibrary()
+    @Published private(set) var currentID: UUID?
+    @Published private(set) var loadError: String?
+    @Published var operationError: String?
 
-        target.noteRows.sort {
-            guard let d1 = target.dateFromGiorno($0.giorno),
-                  let d2 = target.dateFromGiorno($1.giorno)
-            else { return $0.giorno < $1.giorno }
-            return d1 < d2
+    private let store: LibraryStore
+    private let defaults: UserDefaults
+
+    var projects: [Project] { library.projects }
+    var backupProjects: [Project] { library.backupProjects }
+    var labels: [ProjectLabel] { library.labels }
+    var preferences: ProjectPreferences { library.preferences }
+    var currentProject: Project? {
+        guard let id = currentID else { return nil }
+        return projects.first { $0.id == id } ?? backupProjects.first { $0.id == id }
+    }
+    var isBackup: Bool { backupProjects.contains { $0.id == currentID } }
+    var hasPrevious: Bool { store.hasPrevious }
+    var hasImportCopy: Bool { store.hasImportCopy }
+
+    init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
+         defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        store = LibraryStore(documents: documents, defaults: defaults)
+        reload()
+    }
+
+    func reload() {
+        do {
+            library = try store.open()
+            loadError = nil
+            let last = defaults.string(forKey: "lastProjectId").flatMap(UUID.init(uuidString:))
+            selectInitialProject(last)
+        } catch {
+            loadError = error.localizedDescription
         }
+    }
 
-        if let idx = source.noteRows.firstIndex(where: { $0.id == row.id }) {
-            source.noteRows.remove(at: idx)
+    func recover(using backup: ProjectLibrary? = nil) {
+        guard loadError != nil else { return }
+        do {
+            library = try store.recover(using: backup)
+            loadError = nil
+            selectInitialProject(nil)
+        } catch {
+            loadError = error.localizedDescription
         }
+    }
 
-        let sourceIsBackup = backupProjects.contains(where: { $0.id == source.id })
-        let targetIsBackup = backupProjects.contains(where: { $0.id == target.id })
+    private func selectInitialProject(_ id: UUID?) {
+        let all = projects + backupProjects
+        select(all.first { $0.id == id } ?? navigationProjects(backup: false).first
+               ?? projects.first ?? navigationProjects(backup: true).first)
+    }
 
-        if sourceIsBackup || targetIsBackup {
-            saveBackupProjects()
-            saveBackupOrder()
+    func select(_ project: Project?) {
+        if let project, !projects.contains(where: { $0.id == project.id }),
+           !backupProjects.contains(where: { $0.id == project.id }) { return }
+        currentID = project?.id
+        defaults.set(currentID?.uuidString, forKey: "lastProjectId")
+    }
+
+    // Le modifiche avvengono su valori Swift indipendenti. La UI riceve la
+    // nuova versione solo se il salvataggio di tutti i dati è riuscito.
+    @discardableResult
+    private func commit(importing: Bool = false, _ change: (inout ProjectLibrary) throws -> Void) -> Bool {
+        guard loadError == nil else { return false }
+        do {
+            var next = library
+            try change(&next)
+            next.cleanPreferences()
+            guard importing || next != library else {
+                operationError = nil
+                return true
+            }
+            try store.save(next, replacing: library, importing: importing)
+            operationError = nil
+            library = next
+            return true
+        } catch {
+            operationError = "Modifica non salvata. \(error.localizedDescription)"
+            return false
         }
-        if !sourceIsBackup || !targetIsBackup {
-            saveProjects()
-        }
+    }
 
-        cleanupEmptyLock()
-        objectWillChange.send()
+    func setPreference<T>(_ key: WritableKeyPath<ProjectPreferences, T>, _ value: T) {
+        commit { $0.preferences[keyPath: key] = value }
+    }
+
+    @discardableResult
+    func importLibrary(_ incoming: ProjectLibrary) -> Bool {
+        guard commit(importing: true, { library in
+            library = incoming
+            try library.prepareForImport()
+        }) else { return false }
+        selectInitialProject(nil)
         return true
     }
 
-    func postCycleNotification() {
-        NotificationCenter.default.post(
-          name: Notification.Name("CycleProjectNotification"),
-          object: nil)
+    func readImportCopy() throws -> ProjectLibrary {
+        try store.readImportCopy()
     }
-    func cleanupEmptyLock() {
-        if let lid = lockedLabelID {
-            let hasCurr = projects.contains { $0.labelID == lid }
-            if !hasCurr {
-                lockedLabelID = nil
-                currentProject = projects.first
+
+    @discardableResult
+    func addProject(name: String, labelID: UUID? = nil) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { operationError = "Inserisci il nome del progetto."; return false }
+        let item = Project(name: name, labelID: labelID)
+        guard commit({ data in
+            data.projects.append(item)
+            if data.preferences.lockedLabelID != labelID { data.preferences.lockedLabelID = nil }
+        }) else { return false }
+        select(item)
+        return true
+    }
+
+    @discardableResult
+    func update(_ project: Project, change: (inout Project) -> Void) -> Bool {
+        commit { data in
+            try data.update(project.id) { item in
+                let oldName = item.name
+                change(&item)
+                if oldName != item.name {
+                    item.name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !item.name.isEmpty else { throw StoreError("Inserisci il nome del progetto.") }
+                }
             }
         }
-        if let lid = lockedBackupLabelID {
-            let hasBack = backupProjects.contains { $0.labelID == lid }
-            if !hasBack {
-                lockedBackupLabelID = nil
-                currentProject = projects.first
+    }
+
+    func saveRows(_ rows: [NoteRow], for original: Project) -> Bool {
+        commit { data in
+            try data.update(original.id) { item in
+                guard item.noteRows == original.noteRows else {
+                    throw StoreError("La nota è cambiata in un'altra finestra. Controlla le modifiche prima di riaprirla.")
+                }
+                item.noteRows = NoteDay.sorted(rows.filter { !$0.isEmpty })
             }
+        }
+    }
+
+    @discardableResult
+    func deleteProject(project: Project) -> Bool {
+        let wasBackup = backupProjects.contains { $0.id == project.id }
+        guard commit({ data in
+            data.projects.removeAll { $0.id == project.id }
+            data.backupProjects.removeAll { $0.id == project.id }
+        }) else { return false }
+        if currentID == project.id {
+            select(navigationProjects(backup: wasBackup).first ?? navigationProjects(backup: false).first
+                   ?? projects.first ?? navigationProjects(backup: true).first)
+        }
+        return true
+    }
+
+    func isProjectRunning(_ project: Project, now: Date = Date()) -> Bool {
+        guard let last = project.noteRows.last, project.noteRows.contains(where: { $0.orari.hasSuffix("-") })
+        else { return false }
+        let today = NoteDay.calendar.startOfDay(for: now)
+        let active = project.noteRows.last { $0.date == today } ?? last
+        return active.orari.hasSuffix("-")
+    }
+
+    @discardableResult
+    func tapTimer(now: Date = Date()) -> Bool {
+        guard let id = currentID, let index = projects.firstIndex(where: { $0.id == id }) else { return false }
+        let cal = NoteDay.calendar
+        let today = cal.startOfDay(for: now)
+        let time = NoteDay.string(now, format: "HH:mm")
+        return commit { data in
+            var current = data.projects[index]
+            // Archivia ogni mese concluso separatamente. Una data illeggibile
+            // rimane correggibile nel progetto, senza attribuirle un anno.
+            guard let monthStart = cal.dateInterval(of: .month, for: today)?.start else {
+                throw StoreError("Impossibile determinare l'inizio del mese.")
+            }
+            var archived: [Date: [NoteRow]] = [:]
+            current.noteRows.removeAll { row in
+                guard let day = row.date, day < monthStart,
+                      let month = cal.dateInterval(of: .month, for: day)?.start else { return false }
+                archived[month, default: []].append(row)
+                return true
+            }
+            for month in archived.keys.sorted() {
+                let name = current.name + " " + NoteDay.string(month, format: "LLLL yy")
+                let archive = Project(name: name, noteRows: archived[month] ?? [], labelID: current.labelID,
+                                      archiveYear: cal.component(.year, from: month))
+                data.backupProjects.append(archive)
+            }
+            if let i = current.noteRows.lastIndex(where: { $0.date == today }) {
+                if current.noteRows[i].orari.hasSuffix("-") {
+                    current.noteRows[i].orari += time
+                } else {
+                    current.noteRows[i].orari += (current.noteRows[i].orari.isEmpty ? "" : " ") + time + "-"
+                }
+            } else {
+                current.noteRows.append(NoteRow(giorno: NoteDay.string(today), orari: time + "-"))
+            }
+            data.projects[index] = current
+        }
+    }
+
+    @discardableResult
+    func moveRow(_ row: NoteRow, from source: Project, to target: Project, isDraft: Bool = false) -> Bool {
+        return commit { data in
+            guard !row.isEmpty, source.id != target.id else {
+                throw StoreError("Scegli una riga non vuota e un progetto diverso.")
+            }
+            if isDraft, (data.projects + data.backupProjects).contains(where: { project in
+                project.noteRows.contains { $0.id == row.id }
+            }) {
+                throw StoreError("La riga è già stata salvata. Riapri la nota.")
+            }
+            try data.update(source.id) { origin in
+                if !isDraft {
+                    guard let i = origin.noteRows.firstIndex(where: { $0.id == row.id }) else {
+                        throw StoreError("La riga non è più nel progetto di origine.")
+                    }
+                    guard source.noteRows.first(where: { $0.id == row.id }) == origin.noteRows[i] else {
+                        throw StoreError("La riga è cambiata. Riapri la nota prima di spostarla.")
+                    }
+                    origin.noteRows.remove(at: i)
+                }
+            }
+            try data.update(target.id) { dest in
+                guard !dest.noteRows.contains(where: { $0.id == row.id }) else {
+                    throw StoreError("Riga già presente nel progetto di destinazione.")
+                }
+                dest.noteRows.append(row)
+                dest.noteRows = NoteDay.sorted(dest.noteRows)
+            }
+        }
+    }
+
+    @discardableResult
+    func addLabel(title: String, color: String) -> Bool {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { operationError = "Inserisci il nome dell'etichetta."; return false }
+        let label = ProjectLabel(title: title, color: color)
+        return commit { $0.labels.append(label) }
+    }
+
+    func updateLabel(_ label: ProjectLabel, change: (inout ProjectLabel) -> Void) -> Bool {
+        commit { data in
+            guard let i = data.labels.firstIndex(where: { $0.id == label.id }) else {
+                throw StoreError("Etichetta non trovata.")
+            }
+            change(&data.labels[i])
+            if data.labels[i].title != label.title {
+                let title = data.labels[i].title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty else { throw StoreError("Inserisci il nome dell'etichetta.") }
+                data.labels[i].title = title
+            }
+        }
+    }
+
+    func deleteLabel(label: ProjectLabel) -> Bool {
+        commit { data in
+            data.labels.removeAll { $0.id == label.id }
+            for i in data.projects.indices where data.projects[i].labelID == label.id {
+                data.projects[i].labelID = nil
+            }
+            for i in data.backupProjects.indices where data.backupProjects[i].labelID == label.id {
+                data.backupProjects[i].labelID = nil
+            }
+        }
+    }
+
+    func moveLabels(indices: IndexSet, offset: Int) {
+        guard indices.allSatisfy(labels.indices.contains), (0...labels.count).contains(offset) else { return }
+        commit { $0.labels.move(fromOffsets: indices, toOffset: offset) }
+    }
+
+    func moveProjects(_ group: [Project], backup: Bool, indices: IndexSet, offset: Int) {
+        guard indices.allSatisfy(group.indices.contains), (0...group.count).contains(offset) else { return }
+        let ids = Set(group.map(\.id))
+        commit { data in
+            var list = backup ? data.backupProjects : data.projects
+            let slots = list.indices.filter { ids.contains(list[$0].id) }
+            var ordered = slots.map { list[$0] }
+            guard ordered.map(\.id) == group.map(\.id) else {
+                throw StoreError("Elenco modificato. Riprova il riordino.")
+            }
+            ordered.move(fromOffsets: indices, toOffset: offset)
+            for (slot, item) in zip(slots, ordered) { list[slot] = item }
+            if backup { data.backupProjects = list } else { data.projects = list }
+        }
+    }
+
+    // MARK: - Visualizzazione e navigazione
+
+    func availableBackupYears() -> [Int] {
+        Set(backupProjects.compactMap(\.archiveYear)).sorted()
+    }
+
+    func grouped(backup: Bool, includeHidden: Bool = false, query: String = "") -> [Project] {
+        let list = (backup ? backupProjects : projects).filter { project in
+            (includeHidden || library.isVisible(project, backup: backup)) && project.matches(query)
+        }
+        let groups = Dictionary(grouping: list, by: \.labelID)
+        return (groups[nil] ?? []) + labels.flatMap { groups[$0.id] ?? [] }
+    }
+
+    func displayedBackupProjects() -> [Project] { grouped(backup: true) }
+
+    func lock(backup: Bool) -> UUID? {
+        backup ? preferences.lockedBackupLabelID : preferences.lockedLabelID
+    }
+
+    func toggleLock(_ label: ProjectLabel, backup: Bool) {
+        let id = lock(backup: backup) == label.id ? nil : label.id
+        if let id, !library.canLock(id, backup: backup) {
+            operationError = "Per bloccare questa etichetta, rendi visibile almeno un suo progetto nello scorrimento."
+            return
+        }
+        guard commit({ data in
+            if backup { data.preferences.lockedBackupLabelID = id }
+            else { data.preferences.lockedLabelID = id }
+        }) else { return }
+        if id != nil, let first = navigationProjects(backup: backup).first { select(first) }
+    }
+
+    func navigationProjects(backup: Bool, query: String = "") -> [Project] {
+        let locked = lock(backup: backup)
+        return grouped(backup: backup, query: query).filter { project in
+            if let locked, locked != project.labelID { return false }
+            return library.includesInCycle(project.labelID, backup: backup)
+        }
+    }
+
+    func step(_ direction: Int, in list: [Project]) {
+        guard !list.isEmpty else { return }
+        guard let i = list.firstIndex(where: { $0.id == currentID }) else {
+            select(direction > 0 ? list.first : list.last)
+            return
+        }
+        select(list[(i + direction + list.count) % list.count])
+    }
+
+    func returnToCurrent() {
+        if preferences.lockedBackupLabelID != nil { setPreference(\.lockedBackupLabelID, nil) }
+        select(navigationProjects(backup: false).first ?? grouped(backup: false).first ?? projects.first)
+    }
+
+    // MARK: - Esportazione
+
+    private func exportURL(_ name: String, directory: URL) throws -> URL {
+        let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(name)
+    }
+
+    func getExportURL(directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        guard loadError == nil else { throw StoreError("Dati non disponibili.") }
+        let url = try exportURL("MonteOreExport.json", directory: directory)
+        try store.writeBackup(library, to: url)
+        return url
+    }
+
+    func getCSVExportURL(labelFilter: UUID? = nil,
+                         directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        guard loadError == nil else { throw StoreError("Dati non disponibili.") }
+        let url = try exportURL("MonteoreCSV.txt", directory: directory)
+        func escape(_ text: String) -> String {
+            guard text.contains(where: { $0 == "," || $0 == "\"" || $0.isNewline }) else { return text }
+            return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        var txt = ""
+        for backup in [false, true] {
+            if backup { txt += "=== Mensilità Passate ===\n" }
+            for p in grouped(backup: backup, includeHidden: true) where labelFilter == nil || p.labelID == labelFilter {
+                txt += "\(escape(p.name)),\(p.totalProjectTimeString)\n"
+                for r in p.noteRows {
+                    txt += "\(escape(r.giorno)),,\(r.totalTimeString),\(escape(r.orari)),\(escape(r.note))\n"
+                }
+                txt += "\n"
+            }
+        }
+        try txt.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+}
+
+extension ProjectLibrary {
+    mutating func update(_ id: UUID, change: (inout Project) throws -> Void) throws {
+        if let i = projects.firstIndex(where: { $0.id == id }) {
+            try change(&projects[i])
+        } else if let i = backupProjects.firstIndex(where: { $0.id == id }) {
+            try change(&backupProjects[i])
+            backupProjects[i].setLegacyYearIfNeeded()
+        } else {
+            throw StoreError("Il progetto non è più disponibile.")
         }
     }
 }
 
 // MARK: - ActivityView
-struct ActivityView: UIViewControllerRepresentable {
-    var activityItems: [Any]
-    var applicationActivities: [UIActivity]? = nil
-    func makeUIViewController(
-      context: Context) -> UIActivityViewController
-    {
-        UIActivityViewController(
-          activityItems: activityItems,
-          applicationActivities: applicationActivities)
+private struct ActivityView: UIViewControllerRepresentable {
+    let file: ExportFile
+    let onError: (String) -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, error in
+            file.discard()
+            if let error {
+                DispatchQueue.main.async { onError(error.localizedDescription) }
+            }
+        }
+        return controller
     }
-    func updateUIViewController(
-      _ vc: UIActivityViewController,
-      context: Context) {}
+
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - LabelAssignmentView
 struct LabelAssignmentView: View {
-    @ObservedObject var project: Project
+    let project: Project
     @ObservedObject var projectManager: ProjectManager
     @Environment(\.presentationMode) var presentationMode
-    @State private var closeVisible = false
+    @State private var selectedID: UUID?
+
+    init(project: Project, projectManager: ProjectManager) {
+        self.project = project
+        self.projectManager = projectManager
+        _selectedID = State(initialValue: project.labelID)
+    }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack {
                 List {
                     ForEach(projectManager.labels) { label in
@@ -857,36 +1139,25 @@ struct LabelAssignmentView: View {
                                 .frame(width: 20, height: 20)
                             Text(label.title)
                             Spacer()
-                            if project.labelID == label.id {
+                            if selectedID == label.id {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundColor(.blue)
                             }
                         }
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            project.labelID = (project.labelID == label.id
-                                               ? nil : label.id)
-                            closeVisible = (project.labelID != nil)
-                            if projectManager.backupProjects.contains(
-                               where: { $0.id == project.id }) {
-                                projectManager.saveBackupProjects()
-                                projectManager.saveBackupOrder()
-                            } else {
-                                projectManager.saveProjects()
-                            }
-                            projectManager.cleanupEmptyLock()
-                            projectManager.objectWillChange.send()
+                            selectedID = selectedID == label.id ? nil : label.id
                         }
                     }
                 }
 
-                if closeVisible {
+                if selectedID != project.labelID {
                     Button(action: {
-                        presentationMode.wrappedValue.dismiss()
-                        projectManager.cleanupEmptyLock()
-                        projectManager.objectWillChange.send()
+                        if projectManager.update(project, change: { $0.labelID = selectedID }) {
+                            presentationMode.wrappedValue.dismiss()
+                        }
                     }) {
-                        Text("Chiudi")
+                        Text("Salva")
                             .font(.title2)
                             .foregroundColor(.white)
                             .padding()
@@ -908,12 +1179,13 @@ struct LabelAssignmentView: View {
                 }
             }
         }
+        .storageErrors(projectManager)
     }
 }
 
 // MARK: - CombinedProjectEditSheet
 struct CombinedProjectEditSheet: View {
-    @ObservedObject var project: Project
+    let project: Project
     @ObservedObject var projectManager: ProjectManager
     @Environment(\.presentationMode) var presentationMode
     @State private var newName: String
@@ -933,26 +1205,9 @@ struct CombinedProjectEditSheet: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .padding(.horizontal)
                 Button(action: {
-                    let oldName = project.name
-                    if projectManager.backupProjects.contains(where: {
-                       $0.id == project.id }) {
-                        let docs = FileManager.default
-                                    .urls(for: .documentDirectory,
-                                          in: .userDomainMask)[0]
-                        let oldURL = docs.appendingPathComponent(
-                                     "\(oldName).json")
-                        project.name = newName
-                        let newURL = docs.appendingPathComponent(
-                                     "\(project.name).json")
-                        try? FileManager.default.moveItem(
-                          at: oldURL, to: newURL)
-                        projectManager.saveBackupOrder()
-                        projectManager.saveBackupProjects()
-                    } else {
-                        projectManager.renameProject(
-                          project: project, newName: newName)
+                    if projectManager.update(project, change: { $0.name = newName }) {
+                        presentationMode.wrappedValue.dismiss()
                     }
-                    presentationMode.wrappedValue.dismiss()
                 }) {
                     Text("Conferma")
                         .font(.title2)
@@ -986,13 +1241,9 @@ struct CombinedProjectEditSheet: View {
                       title: Text("Elimina progetto"),
                       message: Text("Sei sicuro di voler eliminare \(project.name)?"),
                       primaryButton: .destructive(Text("Elimina")) {
-                          if projectManager.backupProjects.contains(where: {
-                             $0.id == project.id }) {
-                              projectManager.deleteBackupProject(project: project)
-                          } else {
-                              projectManager.deleteProject(project: project)
+                          if projectManager.deleteProject(project: project) {
+                              presentationMode.wrappedValue.dismiss()
                           }
-                          presentationMode.wrappedValue.dismiss()
                       },
                       secondaryButton: .cancel()
                     )
@@ -1000,6 +1251,7 @@ struct CombinedProjectEditSheet: View {
             }
         }
         .padding()
+        .storageErrors(projectManager)
     }
 }
 
@@ -1019,7 +1271,8 @@ struct ProjectEditToggleButton: View {
 
 // MARK: - ProjectRowView
 struct ProjectRowView: View {
-    @ObservedObject var project: Project
+    let project: Project
+    let isBackupRow: Bool
     @ObservedObject var projectManager: ProjectManager
     var editingProjects: Bool
 
@@ -1027,52 +1280,25 @@ struct ProjectRowView: View {
     @State private var showSheet      = false
 
     var body: some View {
-        let isBackupRow = projectManager.backupProjects.contains {
-                            $0.id == project.id }
+        let running = projectManager.isProjectRunning(project)
 
         HStack(spacing: 0) {
             Button(action: {
-                guard !( (!isBackupRow &&
-                         projectManager.lockedLabelID != nil &&
-                         project.labelID != projectManager.lockedLabelID)
-                       || (isBackupRow &&
-                           projectManager.lockedBackupLabelID != nil &&
-                           project.labelID != projectManager.lockedBackupLabelID)
-                ) else { return }
-
+                projectManager.select(project)
                 withAnimation(.easeIn(duration: 0.2)) { isHighlighted = true }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        isHighlighted = false
-                    }
-                    projectManager.lockedBackupLabelID = nil
-                    projectManager.currentProject = project
+                    isHighlighted = false
                 }
             }) {
                 HStack {
-                    // ** Smaller font here **
                     Text(project.name)
-                       // .font(.headline)
+                        .foregroundColor(running ? .black : .primary)
                     Spacer()
                 }
                 .padding(.vertical, 8)
                 .padding(.horizontal, 10)
             }
-            .disabled(
-                (!isBackupRow &&
-                 projectManager.lockedLabelID != nil &&
-                 project.labelID != projectManager.lockedLabelID)
-                ||
-                (isBackupRow &&
-                 projectManager.lockedBackupLabelID != nil &&
-                 project.labelID != projectManager.lockedBackupLabelID)
-            )
-            .opacity(
-                (!isBackupRow &&
-                 projectManager.lockedLabelID != nil &&
-                 project.labelID != projectManager.lockedLabelID)
-                ? 0.5 : 1
-            )
+            .disabled(projectManager.lock(backup: isBackupRow).map { $0 != project.labelID } ?? false)
             .buttonStyle(PlainButtonStyle())
             .contentShape(Rectangle())
 
@@ -1088,7 +1314,7 @@ struct ProjectRowView: View {
             .contentShape(Rectangle())
         }
         .background(
-            projectManager.isProjectRunning(project)
+            running
             ? Color.yellow
             : (isHighlighted ? Color.gray.opacity(0.3) : Color.clear)
         )
@@ -1127,38 +1353,39 @@ struct LabelHeaderView: View {
     }
 
     private var isLocked: Bool {
-        isBackup
-            ? (projectManager.lockedBackupLabelID == label.id)
-            : (projectManager.lockedLabelID == label.id)
+        projectManager.lock(backup: isBackup) == label.id
     }
 
     @ViewBuilder
-private var labelTitleView: some View {
-    if !isBackup, let onCreate = onCreateWithLabel {
-        Button(action: onCreate) {
+    private var labelTitleView: some View {
+        if !isBackup, let onCreate = onCreateWithLabel {
+            Button(action: onCreate) {
+                Text(label.title)
+                    .font(.headline)
+                    .underline()
+                    .foregroundColor(label.titleColor)
+                    .frame(minWidth: 50) // ← AGGIUNTO: dimensione minima
+            }
+            .buttonStyle(PlainButtonStyle())
+        } else {
             Text(label.title)
                 .font(.headline)
                 .underline()
-                .foregroundColor(Color(hex: label.color))
+                .foregroundColor(label.titleColor)
                 .frame(minWidth: 50) // ← AGGIUNTO: dimensione minima
         }
-        .buttonStyle(PlainButtonStyle())
-    } else {
-        Text(label.title)
-            .font(.headline)
-            .underline()
-            .foregroundColor(Color(hex: label.color))
-            .frame(minWidth: 50) // ← AGGIUNTO: dimensione minima
     }
-}
 
     @ViewBuilder
     private var lockButtonView: some View {
         if hasInSection {
             Button(action: toggleLock) {
                 Image(systemName: isLocked ? "lock.fill" : "lock.open")
-                    .foregroundColor(.black)
+                    .foregroundColor(.primary)
+                    .frame(width: 36, height: 32)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(isLocked ? "Sblocca \(label.title)" : "Blocca \(label.title)")
             .buttonStyle(PlainButtonStyle())
             .contentShape(Rectangle())
         }
@@ -1169,34 +1396,18 @@ private var labelTitleView: some View {
         if hasInSection, let onToggleCollapse = onToggleCollapse {
             Button(action: onToggleCollapse) {
                 Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                    .foregroundColor(.black)
+                    .foregroundColor(.primary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(isCollapsed ? "Espandi \(label.title)" : "Comprimi \(label.title)")
             .buttonStyle(PlainButtonStyle())
             .contentShape(Rectangle())
         }
     }
 
     private func toggleLock() {
-        if isBackup {
-            if projectManager.lockedBackupLabelID == label.id {
-                projectManager.lockedBackupLabelID = nil
-            } else {
-                projectManager.lockedBackupLabelID = label.id
-                if let first = projectManager.backupProjects.first(where: { $0.labelID == label.id }) {
-                    projectManager.currentProject = first
-                }
-            }
-        } else {
-            if projectManager.lockedLabelID == label.id {
-                projectManager.lockedLabelID = nil
-            } else {
-                projectManager.lockedLabelID = label.id
-                if let first = projectManager.projects.first(where: { $0.labelID == label.id }) {
-                    projectManager.currentProject = first
-                }
-            }
-        }
-        projectManager.cleanupEmptyLock()
+        projectManager.toggleLock(label, backup: isBackup)
     }
 
     var body: some View {
@@ -1219,18 +1430,9 @@ private var labelTitleView: some View {
                       let uuid = UUID(uuidString: str)
                 else { return }
                 DispatchQueue.main.async {
-                    if isBackup {
-                        if let i = projectManager.backupProjects.firstIndex(where: { $0.id == uuid }) {
-                            projectManager.backupProjects[i].labelID = label.id
-                            projectManager.saveBackupProjects()
-                            projectManager.saveBackupOrder()
-                        }
-                    } else {
-                        if let i = projectManager.projects.firstIndex(where: { $0.id == uuid }) {
-                            projectManager.projects[i].labelID = label.id
-                            projectManager.saveProjects()
-                            projectManager.cleanupEmptyLock()
-                        }
+                    let list = isBackup ? projectManager.backupProjects : projectManager.projects
+                    if let item = list.first(where: { $0.id == uuid }) {
+                        projectManager.update(item) { $0.labelID = label.id }
                     }
                 }
             }
@@ -1305,7 +1507,7 @@ struct LabelsManagerView: View {
     @State private var isEditingLabels = false
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack {
                 List {
                     ForEach(projectManager.labels) { label in
@@ -1338,9 +1540,7 @@ struct LabelsManagerView: View {
                         }
                     }
                     .onMove { idx, off in
-                        projectManager.labels.move(fromOffsets: idx,
-                                                   toOffset: off)
-                        projectManager.saveLabels()
+                        projectManager.moveLabels(indices: idx, offset: off)
                     }
                 }
                 .listStyle(PlainListStyle())
@@ -1354,11 +1554,10 @@ struct LabelsManagerView: View {
                         .frame(width: 50)
                     Button("Crea") {
                         guard !newLabelTitle.isEmpty else { return }
-                        projectManager.addLabel(
-                          title: newLabelTitle,
-                          color: UIColor(newLabelColor).toHex)
-                        newLabelTitle = ""
-                        newLabelColor = .black
+                        if projectManager.addLabel(title: newLabelTitle, color: UIColor(newLabelColor).toHex) {
+                            newLabelTitle = ""
+                            newLabelColor = .black
+                        }
                     }
                     .foregroundColor(.green)
                     .padding(8)
@@ -1409,6 +1608,7 @@ struct LabelsManagerView: View {
                 }
             }
         }
+        .storageErrors(projectManager)
     }
 }
 
@@ -1437,9 +1637,7 @@ struct RenameLabelSheetWrapper: View {
                 .textFieldStyle(RoundedBorderTextFieldStyle())
                 .padding()
             Button(action: {
-                projectManager.renameLabel(label: label,
-                                           newTitle: newName)
-                onDismiss()
+                if projectManager.updateLabel(label, change: { $0.title = newName }) { onDismiss() }
             }) {
                 Text("Conferma")
                     .font(.title2)
@@ -1452,6 +1650,7 @@ struct RenameLabelSheetWrapper: View {
             .contentShape(Rectangle())
         }
         .padding()
+        .storageErrors(projectManager)
     }
 }
 
@@ -1467,8 +1666,7 @@ struct DeleteLabelSheetWrapper: View {
                 .multilineTextAlignment(.center)
                 .padding()
             Button(action: {
-                projectManager.deleteLabel(label: label)
-                onDismiss()
+                if projectManager.deleteLabel(label: label) { onDismiss() }
             }) {
                 Text("Elimina")
                     .font(.title2)
@@ -1491,6 +1689,7 @@ struct DeleteLabelSheetWrapper: View {
             .contentShape(Rectangle())
         }
         .padding()
+        .storageErrors(projectManager)
     }
 }
 
@@ -1522,13 +1721,9 @@ struct ChangeLabelColorDirectSheet: View {
                 .labelsHidden()
                 .padding()
             Button(action: {
-                if let i = projectManager.labels.firstIndex(where: {
-                   $0.id == label.id }) {
-                    projectManager.labels[i].color =
-                      UIColor(selectedColor).toHex
-                    projectManager.saveLabels()
+                if projectManager.updateLabel(label, change: { $0.color = UIColor(selectedColor).toHex }) {
+                    onDismiss()
                 }
-                onDismiss()
             }) {
                 Text("Conferma")
                     .font(.title2)
@@ -1551,71 +1746,7 @@ struct ChangeLabelColorDirectSheet: View {
             .contentShape(Rectangle())
         }
         .padding()
-    }
-}
-
-// MARK: - RowDatePickerSheet (full sheet, kept for fallback)
-struct RowDatePickerSheet: View {
-    @Binding var date: Date
-    var onConfirm: () -> Void
-    var onCancel: () -> Void
-
-    var body: some View {
-        NavigationView {
-            VStack {
-                DatePicker("Data", selection: $date, displayedComponents: .date)
-                    .datePickerStyle(.graphical)
-                    .padding()
-                Spacer()
-            }
-            .navigationTitle("Scegli data")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Annulla") { onCancel() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("OK") { onConfirm() }
-                        .foregroundColor(.blue)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - RowDatePickerPopover (piccolo calendario grigio semitrasparente)
-struct RowDatePickerPopover: View {
-    @Binding var date: Date
-    var onConfirm: () -> Void
-
-    var body: some View {
-        VStack(spacing: 8) {
-            DatePicker("Data", selection: $date, displayedComponents: .date)
-                .datePickerStyle(.compact)
-                .labelsHidden()
-            Button("OK") {
-                onConfirm()
-            }
-            .font(.subheadline)
-            .foregroundColor(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .background(Color.blue)
-            .cornerRadius(8)
-        }
-        .padding(12)
-        .frame(width: 220)
-        .background(Color.gray.opacity(0.25))
-        .cornerRadius(12)
-    }
-}
-
-// MARK: - MoveRowRequest
-struct MoveRowRequest: Identifiable {
-    let id: UUID
-    let row: NoteRow
-    init(row: NoteRow) {
-        self.id = row.id
-        self.row = row
+        .storageErrors(projectManager)
     }
 }
 
@@ -1626,45 +1757,13 @@ struct MoveRowSheet: View {
     let onMove: (Project) -> Void
     let onCancel: () -> Void
 
-    private func currentGroups() -> [(label: ProjectLabel?, projects: [Project])] {
-        var groups: [(label: ProjectLabel?, projects: [Project])] = []
-        let unl = projectManager.projects.filter {
-            $0.labelID == nil && $0.id != sourceProject.id
+    private func groups(backup: Bool) -> [(label: ProjectLabel?, projects: [Project])] {
+        let options = projectManager.grouped(backup: backup).filter { $0.id != sourceProject.id }
+        let grouped = Dictionary(grouping: options, by: \.labelID)
+        return ([nil] + projectManager.labels.map(Optional.some)).compactMap { label in
+            guard let list = grouped[label?.id] else { return nil }
+            return (label, list)
         }
-        if !unl.isEmpty {
-            groups.append((label: nil, projects: unl))
-        }
-        for label in projectManager.labels {
-            let labelVisible = projectManager.visibleCurrentLabelIDs.isEmpty
-                || projectManager.visibleCurrentLabelIDs.contains(label.id)
-            if labelVisible {
-                let grp = projectManager.projects.filter {
-                    $0.labelID == label.id && $0.id != sourceProject.id
-                }
-                if !grp.isEmpty {
-                    groups.append((label: label, projects: grp))
-                }
-            }
-        }
-        return groups
-    }
-
-    private func backupGroups() -> [(label: ProjectLabel?, projects: [Project])] {
-        let base = projectManager.displayedBackupProjects().filter {
-            $0.id != sourceProject.id
-        }
-        var groups: [(label: ProjectLabel?, projects: [Project])] = []
-        let unl = base.filter { $0.labelID == nil }
-        if !unl.isEmpty {
-            groups.append((label: nil, projects: unl))
-        }
-        for label in projectManager.labels {
-            let grp = base.filter { $0.labelID == label.id }
-            if !grp.isEmpty {
-                groups.append((label: label, projects: grp))
-            }
-        }
-        return groups
     }
 
     @ViewBuilder
@@ -1675,7 +1774,7 @@ struct MoveRowSheet: View {
                     .fill(Color(hex: label.color))
                     .frame(width: 12, height: 12)
                 Text(label.title)
-                    .foregroundColor(Color(hex: label.color))
+                    .foregroundColor(label.titleColor)
             } else {
                 Text("Senza etichetta")
                     .foregroundColor(.secondary)
@@ -1687,10 +1786,10 @@ struct MoveRowSheet: View {
     }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
-                let currentProjectGroups = currentGroups()
-                let backupProjectGroups = backupGroups()
+                let currentProjectGroups = groups(backup: false)
+                let backupProjectGroups = groups(backup: true)
 
                 if currentProjectGroups.isEmpty && backupProjectGroups.isEmpty {
                     Text("Nessun altro progetto disponibile.")
@@ -1741,27 +1840,18 @@ struct MoveRowSheet: View {
 
 // MARK: - NoteView
 struct NoteView: View {
-    @ObservedObject var project: Project
+    let project: Project
     var projectManager: ProjectManager
-    @Binding var isEditingNote: Bool
-    @Binding var scrollTrigger: UUID
-    
-    @State private var editMode = false
+    let compact: Bool
+    @Binding var editingProject: Project?
+    private var isEditingNote: Bool { editingProject != nil }
     @State private var editedRows: [NoteRow] = []
     @State private var isFullscreenEdit = false
-    @State private var moveRowRequest: MoveRowRequest? = nil
-    @State private var moveError: AlertError? = nil
+    @State private var moveRowRequest: NoteRow?
     @State private var showMoveSuccess = false
 
-    // — Calendar popover state (restored from old version) —
-    @State private var rowDatePickerRowId: UUID? = nil
-    @State private var rowDatePickerDate: Date = Date()
-
-    // — Scroll state —
-    // True on the frame immediately after entering edit mode → triggers scroll-to-bottom
-    @State private var shouldScrollToBottom = false
-    // Remembers which row was last visible so toggling zoom preserves position
-    @State private var lastVisibleRowId: UUID? = nil
+    @State private var calendarRow: NoteRow?
+    @State private var selectedDay = Date()
 
     private var projectNameColor: Color {
         if let lid = project.labelID,
@@ -1772,75 +1862,118 @@ struct NoteView: View {
         return .black
     }
 
-    // MARK: - Shared calendar overlay builder
-    // Reusable overlay that shows the compact date picker popover,
-    // applied identically to both the fullscreen and compact ScrollViews.
-    @ViewBuilder
-    private func calendarOverlay() -> some View {
-        if rowDatePickerRowId != nil {
-            Color.black.opacity(0.001)  // Overlay invisibile ma intercettabile
-                .edgesIgnoringSafeArea(.all)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    // Tap ovunque → chiudi calendario
-                    rowDatePickerRowId = nil
+    private func calendarButton(_ row: NoteRow) -> some View {
+        Button {
+            selectedDay = row.date ?? Date()
+            calendarRow = row
+        } label: {
+            Image(systemName: "calendar").font(.title2).frame(width: 34, height: 38)
+        }
+        .accessibilityLabel("Scegli data")
+    }
+
+    private func rowActions(_ row: NoteRow) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                moveRowRequest = row
+            } label: {
+                Image(systemName: "arrow.up.right.circle").frame(width: 34, height: 38)
+            }
+            .disabled(row.isEmpty)
+            .accessibilityLabel("Sposta riga")
+            Button(role: .destructive) {
+                editedRows.removeAll { $0.id == row.id }
+            } label: {
+                Image(systemName: "minus.circle.fill").frame(width: 34, height: 38)
+            }
+            .accessibilityLabel("Elimina riga")
+        }
+        .font(.title2)
+    }
+
+    private func rowEditor(_ binding: Binding<NoteRow>) -> some View {
+        let row = binding.wrappedValue
+        return Group {
+            if isFullscreenEdit {
+                HStack(spacing: 8) {
+                    calendarButton(row)
+                    TextField("Giorno", text: binding.giorno).frame(width: 180)
+                    Divider()
+                    TextEditor(text: binding.orari).frame(width: 140).accessibilityLabel("Orari")
+                    Divider()
+                    Text(row.totalTimeString).frame(width: 80)
+                    Divider()
+                    TextEditor(text: binding.note).frame(width: 300).accessibilityLabel("Note")
+                    rowActions(row)
                 }
-                .overlay(alignment: .topLeading) {
-                    VStack(spacing: 8) {
-                        DatePicker(
-                            "",
-                            selection: Binding(
-                                get: { rowDatePickerDate },
-                                set: { newDate in
-                                    rowDatePickerDate = newDate
-                                    applyDate(newDate)
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                                        rowDatePickerRowId = nil
-                                    }
-                                }
-                            ),
-                            displayedComponents: .date
-                        )
-                        .datePickerStyle(.compact)
-                        .environment(\.locale, Locale(identifier: "it_IT"))
-                        .labelsHidden()
-                        .accentColor(.blue)
+                .frame(height: 100)
+            } else {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        calendarButton(row)
+                        TextField("Giorno", text: binding.giorno)
+                            .autocorrectionDisabled()
+                            .textFieldStyle(.roundedBorder)
+                        rowActions(row)
                     }
-                    .padding(10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(Color.gray.opacity(0.95))
-                            .shadow(color: Color.black.opacity(0.3), radius: 8)
-                    )
-                    .frame(width: 280)
-                    .padding(.top, 50)
-                    .padding(.leading, 40)
-                    .onTapGesture {
-                        // Swallow taps on the calendar itself so it doesn't close
+                    HStack(spacing: 10) {
+                        TextEditor(text: binding.orari)
+                            .frame(height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .accessibilityLabel("Orari")
+                        Text(row.totalTimeString).monospacedDigit().fixedSize()
+                    }
+                    TextField("Note", text: binding.note).textFieldStyle(.roundedBorder)
+                }
+            }
+        }
+        .font(.system(size: 16))
+        .padding(8)
+        .background(.white.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var editList: some View {
+        ScrollViewReader { proxy in
+            ScrollView(isFullscreenEdit ? [.vertical, .horizontal] : .vertical) {
+                VStack(spacing: 10) {
+                    ForEach($editedRows) { $row in
+                        rowEditor($row).id(row.id)
                     }
                 }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: editedRows.last?.id, initial: true) { _, last in
+                if let last { proxy.scrollTo(last, anchor: .bottomLeading) }
+            }
         }
     }
 
-    // MARK: - Helper: open calendar for a row
-    private func openCalendar(for row: NoteRow) {
-        rowDatePickerRowId = row.id
-        if let d = project.dateFromGiorno(row.giorno) {
-            rowDatePickerDate = d
-        } else {
-            rowDatePickerDate = Date()
+    private func calendarSheet(for rowID: UUID) -> some View {
+        NavigationStack {
+            ScrollView {
+                DatePicker("Data", selection: $selectedDay, in: NoteDay.allowedDates, displayedComponents: .date)
+                    .datePickerStyle(.graphical)
+                    .environment(\.locale, Locale(identifier: "it_IT"))
+                    .environment(\.calendar, NoteDay.calendar)
+                    .padding()
+            }
+            .navigationTitle("Scegli data")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annulla") { calendarRow = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Conferma") {
+                        if let index = editedRows.firstIndex(where: { $0.id == rowID }) {
+                            editedRows[index].giorno = NoteDay.string(selectedDay)
+                        }
+                        calendarRow = nil
+                    }
+                }
+            }
         }
-    }
-
-    // MARK: - Helper: write formatted date back into the row
-    private func applyDate(_ date: Date) {
-        let fmt = DateFormatter()
-        fmt.locale     = Locale(identifier: "it_IT")
-        fmt.dateFormat = "EEEE dd/MM/yy"
-        guard let rid = rowDatePickerRowId,
-              let idx = editedRows.firstIndex(where: { $0.id == rid })
-        else { return }
-        editedRows[idx].giorno = fmt.string(from: date).capitalized
+        .presentationDetents([.height(470), .large])
     }
 
     var body: some View {
@@ -1855,7 +1988,7 @@ struct NoteView: View {
                 // ─── Header: label badge + project name + edit controls ───
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
-                        if let lid = project.labelID,
+                        if !compact, let lid = project.labelID,
                            let lab = projectManager.labels.first(where: {
                             $0.id == lid }) {
                             HStack(spacing: 8) {
@@ -1873,40 +2006,17 @@ struct NoteView: View {
                         }
                         Text("\(project.name): \(project.totalProjectTimeString)")
                             .font(.title3)
+                            .lineLimit(compact ? 1 : 3)
                             .bold()
                             .underline(true, color: projectNameColor)
                             .foregroundColor(.black)
                     }
                     Spacer()
-                    if editMode {
+                    if isEditingNote {
                         VStack {
                             Button(action: {
-                                // Filter empty rows
-                                var rows = editedRows.filter {
-                                    !(
-                                      $0.giorno.trimmingCharacters(in: .whitespaces).isEmpty
-                                      && $0.orari.trimmingCharacters(in: .whitespaces).isEmpty
-                                      && $0.note.trimmingCharacters(in: .whitespaces).isEmpty
-                                    )
-                                }
-                                // Sort chronologically
-                                rows.sort {
-                                    guard let d1 = project.dateFromGiorno($0.giorno),
-                                          let d2 = project.dateFromGiorno($1.giorno)
-                                    else { return $0.giorno < $1.giorno }
-                                    return d1 < d2
-                                }
-                                project.noteRows = rows
-                                if projectManager.backupProjects.contains(
-                                   where: { $0.id == project.id }) {
-                                    projectManager.saveBackupProjects()
-                                    projectManager.saveBackupOrder()
-                                } else {
-                                    projectManager.saveProjects()
-                                }
-                                projectManager.objectWillChange.send()
-                                rowDatePickerRowId = nil          // chiudi calendario
-                                editMode = false
+                                guard projectManager.saveRows(editedRows, for: project) else { return }
+                                editingProject = nil
                                 isFullscreenEdit = false
                             }) {
                                 Text("Salva").foregroundColor(.blue)
@@ -1914,8 +2024,7 @@ struct NoteView: View {
                             .contentShape(Rectangle())
 
                             Button(action: {
-                                rowDatePickerRowId = nil          // chiudi calendario
-                                editMode = false
+                                editingProject = nil
                                 isFullscreenEdit = false
                             }) {
                                 Text("Annulla").foregroundColor(.red)
@@ -1923,11 +2032,11 @@ struct NoteView: View {
                             .contentShape(Rectangle())
                         }
                         .font(.body)
+                        .fixedSize()
                     } else {
                         Button(action: {
                             editedRows = project.noteRows
-                            editMode = true
-                            shouldScrollToBottom = true   // ← scroll to last row once laid out
+                            editingProject = project
                         }) {
                             Text("Modifica")
                                 .font(.body)
@@ -1939,7 +2048,7 @@ struct NoteView: View {
                 .padding(.bottom, 5)
 
                 // ─── Edit mode ───
-                if editMode {
+                if isEditingNote {
                     VStack {
                         // Toolbar: fullscreen toggle + add row
                         HStack {
@@ -1953,6 +2062,7 @@ struct NoteView: View {
                                     .foregroundColor(.blue)
                             }
                             .contentShape(Rectangle())
+                            .accessibilityLabel(isFullscreenEdit ? "Vista compatta" : "Vista estesa")
 
                             Spacer()
 
@@ -1964,233 +2074,13 @@ struct NoteView: View {
                                     .font(.title)
                             }
                             .padding(.trailing)
+                            .accessibilityLabel("Aggiungi riga")
                         }
 
-                        if isFullscreenEdit {
-                            // ──── FULLSCREEN (zoomed) view ────
-                            // MODIFICA QUI: ScrollView 2D per muovere tutto il blocco
-                            
-                            ScrollViewReader { fullProxy in
-                                ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                                    VStack(alignment: .leading, spacing: 12) {
-                                        ForEach($editedRows) { $row in
-                                            // Rimosso ScrollView(.horizontal) interno
-                                            HStack(spacing: 0) {
-                                                // Calendar button
-                                                Button(action: {
-                                                    openCalendar(for: row)
-                                                }) {
-                                                    Image(systemName: "calendar")
-                                                        .font(.title2)
-                                                        .foregroundColor(.blue)
-                                                        .frame(width: 32, height: 100)
-                                                }
-                                                .buttonStyle(PlainButtonStyle())
-                                                .padding(.leading, 4)
-
-                                                // --- Campi (non scrollabili singolarmente ora) ---
-
-                                                // Giorno
-                                                TextField("Giorno", text: $row.giorno)
-                                                    .font(.system(size: 16))
-                                                    .frame(width: 160, height: 100)
-                                                    .padding(.horizontal, 4)
-
-                                                Divider().frame(height: 100).background(Color.black)
-
-                                                // Orari
-                                                TextEditor(text: $row.orari)
-                                                    .font(.system(size: 16))
-                                                    .frame(width: 140, height: 100)
-                                                    .padding(.horizontal, 4)
-
-                                                Divider().frame(height: 100).background(Color.black)
-
-                                                // Totale
-                                                Text(row.totalTimeString)
-                                                    .font(.system(size: 16))
-                                                    .frame(width: 80, height: 100)
-
-                                                Divider().frame(height: 100).background(Color.black)
-
-                                                // Note - MODIFICATO: Width 300 fissa e TextEditor per andare a capo
-                                                TextEditor(text: $row.note)
-                                                    .font(.system(size: 16))
-                                                    .frame(width: 300, height: 100)
-                                                    .padding(.horizontal, 4)
-
-                                                // Move row button
-                                                Button(action: {
-                                                    moveRowRequest = MoveRowRequest(row: row)
-                                                }) {
-                                                    Image(systemName: "arrow.up.right.circle")
-                                                        .font(.title2)
-                                                        .foregroundColor(.blue)
-                                                        .frame(width: 32, height: 100)
-                                                }
-                                                .buttonStyle(PlainButtonStyle())
-
-                                                // Delete button
-                                                Button(action: {
-                                                    if let i = editedRows.firstIndex(where: { $0.id == row.id }) {
-                                                        editedRows.remove(at: i)
-                                                    }
-                                                }) {
-                                                    Image(systemName: "minus.circle.fill")
-                                                        .font(.title2)
-                                                        .foregroundColor(.red)
-                                                        .frame(width: 32, height: 100)
-                                                }
-                                                .buttonStyle(PlainButtonStyle())
-                                                .padding(.trailing, 4)
-                                            }
-                                            .padding(.vertical, 4)
-                                            .background(Color.white.opacity(0.6))
-                                            .cornerRadius(8)
-                                            .id(row.id)
-                                            .onAppear { lastVisibleRowId = row.id }
-                                        }
-                                    }
-                                    .padding(.horizontal, 4)
-                                }
-                                .onAppear {
-                                    DispatchQueue.main.async {
-                                        if shouldScrollToBottom {
-                                            if let lastId = editedRows.last?.id {
-                                                fullProxy.scrollTo(lastId, anchor: .bottom)
-                                            }
-                                            shouldScrollToBottom = false
-                                        } else if let lastId = editedRows.last?.id {
-                                            fullProxy.scrollTo(lastId, anchor: .bottom)  // (or compactProxy)
-                                        }
-                                    }
-                                }
-                                .onChange(of: project.id) { _, _ in
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                        if let lastId = editedRows.last?.id {
-                                            withAnimation(.easeOut(duration: 0.3)) {
-                                                fullProxy.scrollTo(lastId, anchor: .bottom)
-                                            }
-                                        }
-                                    }
-                                }
-                                .onChange(of: scrollTrigger) { _, _ in
-                                    if let lastId = editedRows.last?.id {
-                                        withAnimation(.easeOut(duration: 0.3)) {
-                                            fullProxy.scrollTo(lastId, anchor: .bottom)
-                                        }
-                                    }
-                                }
-                            }
-                            // Attach calendar overlay to fullscreen ScrollView
-                            .overlay(alignment: .topLeading) {
-                                calendarOverlay()
-                            }
-
-                        } else {
-                            // ──── COMPACT (default) view — original layout ──── ALL'INTERNO DELLA PROCEDURA DI MODIFICA DELLE RIGHE DI UNA NOTA
-                            ScrollViewReader { compactProxy in
-                                ScrollView {
-                                    VStack(spacing: 8) {
-                                        ForEach($editedRows) { $row in
-                                            HStack(spacing: 8) {
-                                                // Calendar button
-                                                Button(action: {
-                                                    openCalendar(for: row)
-                                                }) {
-                                                    Image(systemName: "calendar")
-                                                        .font(.title2)
-                                                        .foregroundColor(.blue)
-                                                }
-                                                .buttonStyle(PlainButtonStyle())
-
-                                                TextField("Giorno", text: $row.giorno)
-                                                    .font(.system(size: 14))
-                                                    .frame(height: 60)
-                                                Divider().frame(height: 60)
-                                                    .background(Color.black)
-                                                TextEditor(text: $row.orari)
-                                                    .font(.system(size: 14))
-                                                    .frame(height: 60)
-                                                Divider().frame(height: 60)
-                                                    .background(Color.black)
-                                                Text(row.totalTimeString)
-                                                    .font(.system(size: 14))
-                                                    .frame(height: 60)
-                                                Divider().frame(height: 60)
-                                                    .background(Color.black)
-                                                TextField("Note", text: $row.note)
-                                                    .font(.system(size: 14))
-                                                    .frame(height: 60)
-
-                                                // Move row button
-                                                Button(action: {
-                                                    moveRowRequest = MoveRowRequest(row: row)
-                                                }) {
-                                                    Image(systemName: "arrow.up.right.circle")
-                                                        .font(.title2)
-                                                        .foregroundColor(.blue)
-                                                }
-                                                .buttonStyle(PlainButtonStyle())
-
-                                                // Delete button
-                                                Button(action: {
-                                                    if let i = editedRows.firstIndex(where: { $0.id == row.id }) {
-                                                        editedRows.remove(at: i)
-                                                    }
-                                                }) {
-                                                    Image(systemName: "minus.circle.fill")
-                                                        .font(.title2)
-                                                        .foregroundColor(.red)
-                                                }
-                                                .buttonStyle(PlainButtonStyle())
-                                            }
-                                            .padding(.vertical, 4)
-                                            .id(row.id)
-                                            .onAppear { lastVisibleRowId = row.id }
-                                        }
-                                    }
-                                    .padding(.horizontal, 8)
-                                }
-                                .onAppear {
-                                    DispatchQueue.main.async {
-                                        if shouldScrollToBottom {
-                                            if let lastId = editedRows.last?.id {
-                                                compactProxy.scrollTo(lastId, anchor: .bottom)
-                                            }
-                                            shouldScrollToBottom = false
-                                        } else if let lastId = editedRows.last?.id {
-                                            compactProxy.scrollTo(lastId, anchor: .bottom)  // (or compactProxy)
-                                        }
-                                    }
-                                }
-                                .onChange(of: project.id) { _, _ in
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                        if let lastId = editedRows.last?.id {
-                                            withAnimation(.easeOut(duration: 0.3)) {
-                                                compactProxy.scrollTo(lastId, anchor: .bottom)
-                                            }
-                                        }
-                                    }
-                                }
-                                .onChange(of: scrollTrigger) { _, _ in
-                                    if let lastId = editedRows.last?.id {
-                                        withAnimation(.easeOut(duration: 0.3)) {
-                                            compactProxy.scrollTo(lastId, anchor: .bottom)
-                                        }
-                                    }
-                                }
-                            }
-                            // Attach calendar overlay to compact ScrollView
-                            .overlay(alignment: .topLeading) {
-                                calendarOverlay()
-                            }
-                        }
+                        editList
                     }
-
                 } else {
-    // ─── Read-only view ───
-    ScrollViewReader { readProxy in
+                    ScrollViewReader { readProxy in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 8) {
                                 ForEach(project.noteRows) { row in
@@ -2220,22 +2110,13 @@ struct NoteView: View {
                             }
                             .padding(.horizontal, 8)
                         }
-                        .onChange(of: scrollTrigger) { _, _ in
-                            if let lastId = project.noteRows.last?.id {
-                                readProxy.scrollTo(lastId, anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: project.id) { _, _ in
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                if let lastId = project.noteRows.last?.id {
-                                    readProxy.scrollTo(lastId, anchor: .bottom)
-                                }
-                            }
+                        .onChange(of: project.noteRows.last?.id, initial: true) { _, last in
+                            if let last { readProxy.scrollTo(last, anchor: .bottom) }
                         }
                     }
                 }
             }
-            .padding(20)
+            .padding(compact || isEditingNote ? 8 : 20)
 
             if showMoveSuccess {
                 Image(systemName: "checkmark.circle.fill")
@@ -2252,50 +2133,32 @@ struct NoteView: View {
         }
         .cornerRadius(25)
         .clipped()
-        .sheet(item: $moveRowRequest) { req in
+        .sheet(item: $calendarRow) { row in
+            calendarSheet(for: row.id)
+        }
+        .sheet(item: $moveRowRequest) { row in
             MoveRowSheet(
                 projectManager: projectManager,
                 sourceProject: project,
                 onMove: { target in
-                    let success = projectManager.moveRow(req.row, from: project, to: target)
-                    if success {
-                        if let idx = editedRows.firstIndex(where: { $0.id == req.row.id }) {
-                            editedRows.remove(at: idx)
-                        }
-                        showMoveSuccess = false
-                        DispatchQueue.main.async {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                showMoveSuccess = true
-                            }
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                            withAnimation(.easeOut(duration: 0.3)) {
-                                showMoveSuccess = false
-                            }
-                        }
-                    } else {
-                        moveError = AlertError(message: "Impossibile spostare la riga.")
-                    }
+                    let draft = !project.noteRows.contains { $0.id == row.id }
+                    guard projectManager.moveRow(row, from: project, to: target, isDraft: draft) else { return }
+                    editedRows.removeAll { $0.id == row.id }
+                    editingProject?.noteRows.removeAll { $0.id == row.id }
                     moveRowRequest = nil
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        showMoveSuccess = true
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                        withAnimation(.easeOut(duration: 0.3)) {
+                            showMoveSuccess = false
+                        }
+                    }
                 },
                 onCancel: {
                     moveRowRequest = nil
                 }
-            )
-        }
-        .alert(item: $moveError) { err in
-            Alert(title: Text("Errore"), message: Text(err.message), dismissButton: .default(Text("OK")))
-        }
-        .onChange(of: editMode) {
-            isEditingNote = editMode
-        }
-        .onChange(of: project.id) { _, _ in
-            if editMode {
-                editedRows = project.noteRows
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    scrollTrigger = UUID()
-                }
-            }
+            ).storageErrors(projectManager)
         }
     }
 }
@@ -2326,7 +2189,7 @@ struct ComeFunzionaSheetView: View {
                         • Pigia il grande pulsante scuro per avviare o frenare l'orologio, come in partenza a valle o dopo una sosta in quota.
                         • Ogni riga rappresenta la scalata del giorno corrente, con orari tracciati e un taccuino sulla destra per le note. 
                         • Un percorso corrente (determinato dal trattino '-' sospeso) è tinto di giallo (così come il verde-oro che spunta fra i rami al di là del sentiero, in una bella giornata vissuta, di sole alto e luminoso).
-                        • Al principio di ogni nuovo mese, le tracce dei percorsi vengono archiviate automaticamente nei quaderni dei rifugi (le Mensilità Passate). Perciò non inserire mese o anno nel titolo: Monte Ore organizza automaticamente gli archivi.
+                        • Quando usi il pulsante scuro, le righe dei mesi conclusi passano nelle Mensilità Passate, raggruppate per mese e anno. Le righe senza data valida restano nella nota da correggere.
                         """)
                             .font(.body)
                             .lineSpacing(4)
@@ -2340,6 +2203,7 @@ struct ComeFunzionaSheetView: View {
                         Text("""
                         • Tocca ‘Modifica’ nella vista del progetto per aggiornare le tracce del tempo e gli appunti.
                         • Le righe svuotate interamente vengono rimosse al salvataggio.
+                        • Lo spostamento di una riga tra due progetti è immediato. ‘Annulla’ scarta solo le altre modifiche non salvate.
                         • Se necessario aggiungi nuove righe con ‘+’.
                         • Cambiando la data, le righe si riordinano secondo la sequenza cronologica.
                         • Se un'attività eccede la mezzanotte, al momento di pigiarne il termine col pulsante scuro verrebbe creato un nuovo giorno: modifica invece le tracce del tempo inserendo un termine di fine orario che fuoriesca le 24. Ad esempio, se l'attività si è conclusa all'1:29, inserisci: -25:29.
@@ -2359,7 +2223,7 @@ struct ComeFunzionaSheetView: View {
                         • In Gestione Progetti trovi i progetti correnti e quelli archiviati nelle Mensilità Passate.
                         • Rinomina, elimina o riordina i tuoi itinerari con un semplice trascinamento.
                         • L’ordine eletto determina la mappa dei percorsi, sempre rispettata.
-                        • I progetti archiviati sono solo di osservazione: il cronometro non si attiva al loro interno.
+                        • Nei progetti archiviati puoi correggere le righe, ma il cronometro non si attiva. Rinominarli non cambia l’anno di archiviazione.
                         """)
                             .font(.body)
                             .lineSpacing(4)
@@ -2387,7 +2251,9 @@ struct ComeFunzionaSheetView: View {
                         Text("""
                         • Il pulsante giallo con le frecce funge da bussola: spostati avanti e indietro tra i percorsi.
                         • Se esplori il rifugio (coi registri delle Mensilità Passate), il cronometro lascerà posto ad una scorciatoia per tornare ai percorsi attivi.
-                        • Il flusso segue sempre la mappa definita in Gestione Progetti.
+                        • La lente nella Home filtra le frecce rispettando anni, etichette visibili e lucchetto. In Impostazioni puoi escludere anche i gruppi chiusi. Se un filtro esclude l’intera etichetta bloccata, il lucchetto si apre.
+                        • La lente in Gestione Progetti cerca anche in tutti i gruppi nascosti o chiusi. Alla chiusura della ricerca ritroverai i tuoi filtri.
+                        • L’orologio somma le ore dei giorni selezionati, estremi inclusi, per tutte le etichette. Il punto esclamativo indica le date da correggere. Usa giorno, mese e anno, ad esempio 27/03/26 o 27/03/2026.
                         """)
                             .font(.body)
                             .lineSpacing(4)
@@ -2412,9 +2278,9 @@ struct ComeFunzionaSheetView: View {
 
                         Text("""
                         • Tocca ‘Condividi MonteOre’ per esportare il tuo cammino in JSON (per Backup omnicomprensivo della presente app) o CSV (per spostare il monte orario su Excel).
-                        • Entrambi i file includono anche sia i progetti correnti sia quelli trascorsi, ordinati secondo la mappa.
+                        • Entrambi i file includono progetti correnti e mensilità passate, anche se nascosti. Nell’esportazione CSV puoi limitarti a un’etichetta.
                         • Importa un backup in JSON: ATTENZIONE, tutti i dati correnti saranno sovrascritti.
-                        • Al prompt ‘Sovrascrivere tutto?’, conferma per completare l’operazione.
+                        • Prima della sostituzione viene salvata una copia dei dati. Da Importa File puoi tornare ai dati precedenti all’ultima importazione.
                         
                         
                         
@@ -2455,7 +2321,7 @@ struct CSVExportOptionsView: View {
     let onCancel: () -> Void
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             HStack(spacing: 0) {
                 // ——— Esporta tutto ———
                 VStack {
@@ -2505,13 +2371,18 @@ struct CSVExportOptionsView: View {
     }
 }
 
-import SwiftUI
-import UniformTypeIdentifiers
-
 // Wrapper Identifiable per il file da esportare
 private struct ExportFile: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
+
+    func discard() {
+        let folder = url.deletingLastPathComponent()
+        guard UUID(uuidString: folder.lastPathComponent) != nil,
+              folder.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL
+        else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
 }
 
 // MARK: - Anni mostrati (Mensilità Passate)
@@ -2520,27 +2391,42 @@ struct AnniMostratiSheet: View {
     var onDismiss: () -> Void
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
+                Button {
+                    projectManager.setPreference(\.selectedBackupYears, [])
+                } label: {
+                    HStack {
+                        Text("Tutti gli anni")
+                        Spacer()
+                        if projectManager.preferences.selectedBackupYears.isEmpty {
+                            Image(systemName: "checkmark.circle.fill")
+                        }
+                    }
+                }
                 ForEach(projectManager.availableBackupYears(), id: \.self) { year in
                     Button(action: {
-                        var set = projectManager.selectedBackupYears
+                        var set = projectManager.preferences.selectedBackupYears
                         if set.contains(year) {
                             set.remove(year)
                         } else {
                             set.insert(year)
                         }
-                        projectManager.selectedBackupYears = set
+                        projectManager.setPreference(\.selectedBackupYears, set)
                     }) {
                         HStack {
                             Text(String(year))
                             Spacer()
-                            if projectManager.selectedBackupYears.contains(year) {
+                            if projectManager.preferences.selectedBackupYears.contains(year) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundColor(.blue)
                             }
                         }
                     }
+                }
+                if projectManager.backupProjects.contains(where: { $0.archiveYear == nil }) {
+                    Text("Le mensilità senza un anno riconoscibile compaiono solo con “Tutti gli anni”. Puoi indicare l’anno nel titolo o correggere la data nella nota.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Anni mostrati")
@@ -2550,6 +2436,7 @@ struct AnniMostratiSheet: View {
                 }
             }
         }
+        .storageErrors(projectManager)
     }
 }
 
@@ -2559,39 +2446,18 @@ struct EtichetteMostrateSheet: View {
     var forBackup: Bool
     var onDismiss: () -> Void
 
-    private func isVisible(_ label: ProjectLabel) -> Bool {
-        let set = forBackup ? projectManager.visibleBackupLabelIDs : projectManager.visibleCurrentLabelIDs
-        return set.isEmpty || set.contains(label.id)
+    private var hiddenKey: WritableKeyPath<ProjectPreferences, Set<UUID>> {
+        forBackup ? \.hiddenBackupLabelIDs : \.hiddenCurrentLabelIDs
     }
 
     private func toggle(_ label: ProjectLabel) {
-        if forBackup {
-            var set = projectManager.visibleBackupLabelIDs
-            if set.isEmpty {
-                set = Set(projectManager.labels.map { $0.id })
-            }
-            if set.contains(label.id) {
-                set.remove(label.id)
-            } else {
-                set.insert(label.id)
-            }
-            projectManager.visibleBackupLabelIDs = set
-        } else {
-            var set = projectManager.visibleCurrentLabelIDs
-            if set.isEmpty {
-                set = Set(projectManager.labels.map { $0.id })
-            }
-            if set.contains(label.id) {
-                set.remove(label.id)
-            } else {
-                set.insert(label.id)
-            }
-            projectManager.visibleCurrentLabelIDs = set
-        }
+        var hidden = projectManager.preferences[keyPath: hiddenKey]
+        if !hidden.insert(label.id).inserted { hidden.remove(label.id) }
+        projectManager.setPreference(hiddenKey, hidden)
     }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 ForEach(projectManager.labels) { label in
                     Button(action: { toggle(label) }) {
@@ -2601,7 +2467,7 @@ struct EtichetteMostrateSheet: View {
                                 .frame(width: 20, height: 20)
                             Text(label.title)
                             Spacer()
-                            if isVisible(label) {
+                            if !projectManager.preferences[keyPath: hiddenKey].contains(label.id) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundColor(.blue)
                             }
@@ -2616,195 +2482,110 @@ struct EtichetteMostrateSheet: View {
                 }
             }
         }
+        .storageErrors(projectManager)
     }
 }
 
 // MARK: - Conteggio Ore
 struct HoursCountSheetView: View {
-    @ObservedObject var projectManager: ProjectManager
-    @Environment(\.presentationMode) var presentationMode
-    @State private var fromDate: Date = Date()
-    @State private var toDate: Date = Date()
-    @State private var showMissingYearInfo = false
-
-    struct MissingYearIssue: Identifiable {
-        let id = UUID()
-        let projectName: String
-        let rawDate: String
-    }
-
-    private func parseDateWithRequiredYear(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        let pattern = #"(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?"#
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: trimmed,
-                                        range: NSRange(trimmed.startIndex..., in: trimmed)),
-           let dayRange = Range(match.range(at: 1), in: trimmed),
-           let monthRange = Range(match.range(at: 2), in: trimmed),
-           let yearRange = Range(match.range(at: 3), in: trimmed)
-        {
-            let day = Int(trimmed[dayRange]) ?? 0
-            let month = Int(trimmed[monthRange]) ?? 0
-            let yStr = String(trimmed[yearRange])
-            guard let yVal = Int(yStr) else { return nil }
-            let year = (yStr.count == 2) ? (2000 + yVal) : yVal
-            guard year >= 2000 && year <= 2099 else { return nil }
-            var comps = DateComponents()
-            comps.year = year
-            comps.month = month
-            comps.day = day
-            return Calendar(identifier: .gregorian).date(from: comps)
-        }
-
-        return nil
-    }
-
-    private func hasMissingYear(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let pattern = #"(\d{1,2})\s*/\s*(\d{1,2})(?:\s*/\s*(\d{2,4}))?"#
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: trimmed,
-                                        range: NSRange(trimmed.startIndex..., in: trimmed))
-        {
-            return match.range(at: 3).location == NSNotFound
-        }
-        return false
-    }
-
-    private var normalizedRange: (start: Date, end: Date) {
-        let cal = Calendar.current
-        let start = cal.startOfDay(for: fromDate)
-        let end = cal.startOfDay(for: toDate)
-        return start <= end ? (start, end) : (end, start)
-    }
-
-    private var totalsAndIssues: (totals: [UUID?: Int], issues: [MissingYearIssue]) {
-        var totals: [UUID?: Int] = [:]
-        for label in projectManager.labels {
-            totals[label.id] = 0
-        }
-        totals[nil] = 0
-        var issues: [MissingYearIssue] = []
-
-        let cal = Calendar.current
-        let range = normalizedRange
-        let allProjects = projectManager.projects + projectManager.backupProjects
-        for project in allProjects {
-            for row in project.noteRows {
-                if hasMissingYear(row.giorno) {
-                    issues.append(
-                        MissingYearIssue(
-                            projectName: project.name,
-                            rawDate: row.giorno
-                        )
-                    )
-                    continue
-                }
-                guard let d = parseDateWithRequiredYear(row.giorno) else { continue }
-                let day = cal.startOfDay(for: d)
-                if day < range.start || day > range.end { continue }
-                totals[project.labelID, default: 0] += row.totalMinutes
-            }
-        }
-        return (totals, issues)
-    }
-
-    private func timeString(from minutes: Int) -> String {
-        let h = minutes / 60
-        let m = minutes % 60
-        return "\(h)h \(m)m"
-    }
+    @Environment(\.dismiss) private var dismiss
+    @State private var fromDate = Date()
+    @State private var toDate = Date()
+    @State private var showIssues = false
+    @State private var index: HoursIndex?
+    let projects: [Project]
+    let labels: [ProjectLabel]
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack(spacing: 12) {
-                HStack(spacing: 12) {
-                    DatePicker("Da", selection: $fromDate, displayedComponents: .date)
-                        .environment(\.locale, Locale(identifier: "it_IT"))
-                    DatePicker("A", selection: $toDate, displayedComponents: .date)
-                        .environment(\.locale, Locale(identifier: "it_IT"))
-                    let issues = totalsAndIssues.issues
-                    if !issues.isEmpty {
-                        Button(action: { showMissingYearInfo = true }) {
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .foregroundColor(.red)
-                                .font(.title2)
-                        }
-                        .accessibilityLabel("Date senza anno")
-                    }
+                ViewThatFits(in: .horizontal) {
+                    HStack { dateFilters.fixedSize() }
+                    VStack { dateFilters }
                 }
+                .environment(\.locale, Locale(identifier: "it_IT"))
+                .environment(\.calendar, NoteDay.calendar)
                 .padding(.horizontal)
-                .padding(.top, 8)
-
                 Divider()
 
-                let totals = totalsAndIssues.totals
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(projectManager.labels) { label in
+                if let index {
+                    let totals = index.totals(from: fromDate, to: toDate)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(labels) { label in
+                                HStack {
+                                    Circle()
+                                        .fill(Color(hex: label.color))
+                                        .frame(width: 14, height: 14)
+                                    Text(label.title)
+                                    Spacer()
+                                    Text(minutesString(totals[label.id] ?? 0))
+                                }
+                                .padding(.horizontal)
+                            }
+
+                            Divider().padding(.horizontal)
+
                             HStack {
-                                Circle()
-                                    .fill(Color(hex: label.color))
-                                    .frame(width: 14, height: 14)
-                                Text(label.title)
+                                Text("Senza etichetta")
+                                    .foregroundColor(.secondary)
                                 Spacer()
-                                Text(timeString(from: totals[label.id] ?? 0))
+                                Text(minutesString(totals[nil] ?? 0))
                             }
                             .padding(.horizontal)
                         }
-
-                        Divider().padding(.horizontal)
-
-                        HStack {
-                            Text("Senza etichetta")
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Text(timeString(from: totals[nil] ?? 0))
-                        }
-                        .padding(.horizontal)
+                        .padding(.vertical, 8)
                     }
-                    .padding(.vertical, 8)
+                } else {
+                    ProgressView("Calcolo in corso…").frame(maxHeight: .infinity)
                 }
             }
             .navigationTitle("Conteggio ore")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Chiudi") {
-                        presentationMode.wrappedValue.dismiss()
+                    Button("Chiudi") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if let index, !index.issues.isEmpty {
+                        Button(action: { showIssues = true }) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundColor(.red).font(.title2)
+                        }.accessibilityLabel("Date da correggere")
                     }
                 }
             }
         }
-        .sheet(isPresented: $showMissingYearInfo) {
-            let issues = totalsAndIssues.issues
-            NavigationView {
-                List {
-                    if issues.isEmpty {
-                        Text("Nessuna data senza anno.")
-                            .foregroundColor(.secondary)
-                    } else {
-                        ForEach(issues) { item in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Manca l'anno in nota chiamata \(item.projectName)")
-                                    .font(.headline)
-                                Text("Cella data da riparare: \(item.rawDate)")
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(.vertical, 4)
-                        }
+        .task {
+            let input = projects
+            index = await Task.detached(priority: .userInitiated) { HoursIndex(projects: input) }.value
+        }
+        .sheet(isPresented: $showIssues) {
+            NavigationStack {
+                List(index?.issues ?? []) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(item.projectName).font(.headline)
+                        Text("\(item.reason.rawValue) nella riga \(item.rowNumber)")
+                        Text("Cella data: \(item.rawDate.isEmpty ? "vuota" : item.rawDate)")
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .navigationTitle("Date senza anno")
+                .safeAreaInset(edge: .top) {
+                    Text("Queste righe sono escluse dal conteggio finché la data non viene corretta.")
+                        .font(.subheadline).padding(.horizontal)
+                }
+                .navigationTitle("Date da correggere")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Chiudi") { showMissingYearInfo = false }
+                        Button("Chiudi") { showIssues = false }
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder private var dateFilters: some View {
+        DatePicker("Da", selection: $fromDate, in: NoteDay.allowedDates, displayedComponents: .date)
+        DatePicker("A", selection: $toDate, in: NoteDay.allowedDates, displayedComponents: .date)
     }
 }
 
@@ -2814,7 +2595,7 @@ struct SettingsSheetView: View {
     @Environment(\.presentationMode) var presentationMode
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 HStack(spacing: 12) {
                     Text("Pulsante giallo scorre attraverso le etichette collassate con '>'")
@@ -2826,19 +2607,22 @@ struct SettingsSheetView: View {
                     Spacer(minLength: 16)
 
                     Button(action: {
-                        projectManager.cycleIncludesCollapsedLabels.toggle()
+                        projectManager.setPreference(\.cycleIncludesCollapsedLabels, !projectManager.preferences.cycleIncludesCollapsedLabels)
                     }) {
-                        Text(projectManager.cycleIncludesCollapsedLabels ? "ON" : "OFF")
+                        Text(projectManager.preferences.cycleIncludesCollapsedLabels ? "ON" : "OFF")
                             .font(.headline)
                             .foregroundColor(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(
                                 Capsule()
-                                    .fill(projectManager.cycleIncludesCollapsedLabels ? Color.green : Color.red)
+                                    .fill(projectManager.preferences.cycleIncludesCollapsedLabels ? Color.green : Color.red)
                             )
                     }
-                    .accessibilityLabel("Toggle etichette collassate")
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel("Includi etichette collassate")
+                    .accessibilityValue(projectManager.preferences.cycleIncludesCollapsedLabels ? "Attivo" : "Disattivo")
                 }
                 .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
             }
@@ -2852,6 +2636,7 @@ struct SettingsSheetView: View {
                 }
             }
         }
+        .storageErrors(projectManager)
     }
 }
 
@@ -2871,7 +2656,7 @@ struct CreateProjectWithLabelSheet: View {
             
             Text(label.title)
                 .font(.title)
-                .foregroundColor(Color(hex: label.color))
+                .foregroundColor(label.titleColor)
                 .bold()
             
             TextField("Nome progetto", text: $projectName)
@@ -2902,13 +2687,9 @@ struct CreateProjectWithLabelSheet: View {
                     
                     isTextFieldFocused = false  // ← rimuovi focus prima di chiudere
                     
-                    projectManager.addProject(name: trimmed)
-                    if let p = projectManager.currentProject {
-                        p.labelID = label.id
-                        projectManager.saveProjects()
-                        projectManager.cleanupEmptyLock()
+                    if projectManager.addProject(name: trimmed, labelID: label.id) {
+                        presentationMode.wrappedValue.dismiss()
                     }
-                    presentationMode.wrappedValue.dismiss()
                 }
                 .font(.headline)
                 .foregroundColor(.white)
@@ -2926,6 +2707,7 @@ struct CreateProjectWithLabelSheet: View {
                 isTextFieldFocused = true
             }
         }
+        .storageErrors(projectManager)
     }
 }
 
@@ -2936,8 +2718,8 @@ struct ProjectManagerView: View {
     @State private var showEtichette = false
 
     @State private var showImport = false
-    @State private var importError: AlertError? = nil
-    @State private var pendingImport: ProjectManager.ExportData? = nil
+    @State private var showImportOptions = false
+    @State private var pendingImport: ProjectLibrary?
     @State private var showImportConfirm = false
 
     @State private var showHow = false
@@ -2947,14 +2729,13 @@ struct ProjectManagerView: View {
     @State private var showHoursCount = false
     @State private var showSettings = false
 
-    @State private var editMode: EditMode = .inactive
     @State private var editingProjects = false
 
     // — Stati per l’export CSV/JSON —
     @State private var showExportOpts = false
     @State private var showCSVExportOptions = false
     @State private var exportFile: ExportFile? = nil
-    @State private var csvPrewarmed = false
+    @State private var csvToShare: ExportFile?
 
     @State private var showAnniMostratiBackup = false
     @State private var showEtichetteMostrateBackup = false
@@ -2969,288 +2750,196 @@ struct ProjectManagerView: View {
     private var isSearching: Bool {
         !searchQuery.isEmpty
     }
-    private func matchesSearch(_ project: Project) -> Bool {
-        guard isSearching else { return true }
-        if project.name.localizedCaseInsensitiveContains(searchQuery) {
-            return true
+    @FocusState private var isSearchFocused: Bool
+
+    @ViewBuilder
+    private func projectRows(_ group: [Project], backup: Bool) -> some View {
+        ForEach(group) { item in
+            ProjectRowView(project: item, isBackupRow: backup,
+                           projectManager: projectManager, editingProjects: editingProjects)
         }
-        return project.noteRows.contains {
-            $0.note.localizedCaseInsensitiveContains(searchQuery)
-            || $0.giorno.localizedCaseInsensitiveContains(searchQuery)
+        .onMove { indices, offset in
+            projectManager.moveProjects(group, backup: backup, indices: indices, offset: offset)
         }
     }
 
+    private func section(backup: Bool) -> some View {
+        let prefs = projectManager.preferences
+        let hidden = backup ? prefs.hiddenBackupLabelIDs : prefs.hiddenCurrentLabelIDs
+        let collapseKey: WritableKeyPath<ProjectPreferences, Set<UUID>> = backup
+            ? \.collapsedBackupLabelIDs : \.collapsedCurrentLabelIDs
+        let items = projectManager.grouped(backup: backup, includeHidden: isSearching, query: searchQuery)
+        let groups = Dictionary(grouping: items, by: \.labelID)
+        return Section {
+            if !backup || prefs.pastMonthsVisible || isSearching {
+                if let unlabelled = groups[nil] {
+                    projectRows(unlabelled, backup: backup)
+                }
+                ForEach(projectManager.labels) { label in
+                    let group = groups[label.id] ?? []
+                    let visibleEmptyLabel = !backup && !isSearching && !hidden.contains(label.id)
+                    if !group.isEmpty || visibleEmptyLabel {
+                        let collapsed = !isSearching && prefs[keyPath: collapseKey].contains(label.id)
+                        LabelHeaderView(
+                            label: label, projectManager: projectManager, isBackup: backup,
+                            onCreateWithLabel: backup ? nil : { createProjectWithLabel = label },
+                            isCollapsed: collapsed,
+                            onToggleCollapse: isSearching ? nil : {
+                                var ids = prefs[keyPath: collapseKey]
+                                if collapsed { ids.remove(label.id) } else { ids.insert(label.id) }
+                                projectManager.setPreference(collapseKey, ids)
+                            }
+                        )
+                        if !collapsed && !group.isEmpty {
+                            projectRows(group, backup: backup)
+                        }
+                    }
+                }
+                if isSearching && items.isEmpty {
+                    Text("Nessun risultato").foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(backup ? "Mensilità Passate" : "Progetti Correnti")
+                    .font(isSearching ? .headline : .largeTitle).bold()
+                    .padding(.top, isSearching ? 6 : (backup ? 32 : 10))
+                if !isSearching {
+                    HStack(spacing: 12) {
+                        if backup {
+                            Toggle("Mensilità passate", isOn: Binding(
+                                get: { projectManager.preferences.pastMonthsVisible },
+                                set: { projectManager.setPreference(\.pastMonthsVisible, $0) }
+                            )).labelsHidden()
+                            Button("Anni mostrati") { showAnniMostratiBackup = true }
+                        }
+                        Button("Etichette mostrate") {
+                            if backup { showEtichetteMostrateBackup = true }
+                            else { showEtichetteMostrateCurrent = true }
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundColor(.blue)
+                }
+            }
+        }
+    }
+
+    private var searchBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                TextField("Cerca titolo, note o data", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .focused($isSearchFocused)
+                if !searchText.isEmpty {
+                    Button(action: { searchText = "" }) {
+                        Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+                    }.accessibilityLabel("Cancella ricerca")
+                }
+                Button("Chiudi") {
+                    isSearchFocused = false
+                    showSearch = false
+                    searchText = ""
+                }
+            }
+            Text("Cerca in tutti gli anni e in tutte le etichette, anche nascoste o chiuse.")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal)
+        .padding(.top, 8)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if isSearchFocused {
+                    Spacer()
+                    Button("Fine") { isSearchFocused = false }.foregroundColor(.blue)
+                }
+            }
+        }
+    }
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             VStack {
-                if showSearch {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(.black)
-                        TextField("Cerca titolo, note o data", text: $searchText)
+                if showSearch { searchBar }
+                List {
+                    section(backup: false)
+                    section(backup: true)
+                }
+                .listStyle(.plain)
+                .environment(\.editMode, .constant(editingProjects ? .active : .inactive))
+
+                if !isSearchFocused {
+                    // ───────────── CREAZIONE PROGETTO & ETICHETTE ─────────────
+                    HStack {
+                        TextField("Nuovo progetto", text: $newProjectName)
+                            .font(.title3)
                             .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .disableAutocorrection(true)
-                            .autocapitalization(.none)
-                        if !searchText.isEmpty {
-                            Button(action: { searchText = "" }) {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(.gray)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
                         Button(action: {
-                            showSearch = false
-                            searchText = ""
+                            guard !newProjectName.isEmpty else { return }
+                            if projectManager.addProject(name: newProjectName) { newProjectName = "" }
                         }) {
-                            Text("Chiudi")
-                                .foregroundColor(.blue)
+                            Text("Crea")
+                                .font(.title3)
+                                .foregroundColor(.green)
+                                .padding(8)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color.green, lineWidth: 2)
+                                )
                         }
+                        .contentShape(Rectangle())
+
+                        Button(action: { showEtichette = true }) {
+                            Text("Etichette")
+                                .font(.title3)
+                                .foregroundColor(.red)
+                                .padding(8)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color.red, lineWidth: 2)
+                                )
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .padding()
+
+                    // ───────────── EXPORT / IMPORT ─────────────
+                    HStack {
+                        Button(action: { showExportOpts = true }) {
+                            Text("Condividi Monte Ore")
+                                .font(.title3)
+                                .foregroundColor(.purple)
+                                .padding()
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color.purple, lineWidth: 2)
+                                )
+                        }
+                        .contentShape(Rectangle())
+
+                        Spacer()
+
+                        Button(action: {
+                            if projectManager.hasImportCopy { showImportOptions = true }
+                            else { showImport = true }
+                        }) {
+                            Text("Importa File")
+                                .font(.title3)
+                                .foregroundColor(.orange)
+                                .padding()
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color.orange, lineWidth: 2)
+                                )
+                        }
+                        .contentShape(Rectangle())
                     }
                     .padding(.horizontal)
-                    .padding(.top, 8)
                 }
-                // ───────────────── LISTA PROGETTI ─────────────────
-                List {
-                    let currentProjects = isSearching
-                        ? projectManager.projects.filter { matchesSearch($0) }
-                        : projectManager.projects
-                    let showPastSection = projectManager.pastMonthsVisible || isSearching
-                    let backupBase = isSearching
-                        ? projectManager.backupProjects
-                        : projectManager.displayedBackupProjects()
-                    let backupProjects = isSearching
-                        ? backupBase.filter { matchesSearch($0) }
-                        : backupBase
-
-                    Section(header:
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Progetti Correnti")
-                                .font(.largeTitle).bold()
-                                .padding(.top, 10)
-                            Button("Etichette mostrate") {
-                                showEtichetteMostrateCurrent = true
-                            }
-                            .font(.subheadline)
-                            .foregroundColor(.blue)
-                        }
-                    ) {
-                        let unl = currentProjects.filter { $0.labelID == nil }
-                        if !unl.isEmpty {
-                            ForEach(unl) { p in
-                                ProjectRowView(
-                                    project: p,
-                                    projectManager: projectManager,
-                                    editingProjects: editingProjects
-                                )
-                            }
-                            .onMove { idx, off in
-                                projectManager.moveProjects(
-                                    forLabel: nil,
-                                    indices: idx,
-                                    newOffset: off
-                                )
-                            }
-                        }
-                        ForEach(projectManager.labels) { lab in
-                            let labelVisible = isSearching
-                                ? true
-                                : (projectManager.visibleCurrentLabelIDs.isEmpty
-                                   || projectManager.visibleCurrentLabelIDs.contains(lab.id))
-                            if labelVisible {
-                                let grp = currentProjects.filter { $0.labelID == lab.id }
-                                let isCollapsed = projectManager.collapsedCurrentLabelIDs.contains(lab.id)
-                                if !grp.isEmpty || !isSearching {
-                                    LabelHeaderView(
-                                        label: lab,
-                                        projectManager: projectManager,
-                                        isBackup: false,
-                                        onCreateWithLabel: {
-                                            createProjectWithLabel = lab
-                                        },
-                                        isCollapsed: isCollapsed,
-                                        onToggleCollapse: {
-                                            if isCollapsed {
-                                                projectManager.collapsedCurrentLabelIDs.remove(lab.id)
-                                            } else {
-                                                projectManager.collapsedCurrentLabelIDs.insert(lab.id)
-                                            }
-                                        }
-                                    )
-                                }
-                                if !grp.isEmpty && !isCollapsed {
-                                    ForEach(grp) { p in
-                                        ProjectRowView(
-                                            project: p,
-                                            projectManager: projectManager,
-                                            editingProjects: editingProjects
-                                        )
-                                    }
-                                    .onMove { idx, off in
-                                        projectManager.moveProjects(
-                                            forLabel: lab.id,
-                                            indices: idx,
-                                            newOffset: off
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Section(header:
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Mensilità Passate")
-                                .font(.largeTitle).bold()
-                                .padding(.top, 40)
-                            HStack(spacing: 12) {
-                                Toggle("", isOn: Binding(
-                                    get: { projectManager.pastMonthsVisible },
-                                    set: { projectManager.pastMonthsVisible = $0 }
-                                ))
-                                    .labelsHidden()
-                                Button("Anni mostrati") {
-                                    showAnniMostratiBackup = true
-                                }
-                                .font(.subheadline)
-                                .foregroundColor(.blue)
-                                Button("Etichette mostrate") {
-                                    showEtichetteMostrateBackup = true
-                                }
-                                .font(.subheadline)
-                                .foregroundColor(.blue)
-                            }
-                        }
-                    ) {
-                        if showPastSection {
-                            let backupUnl = backupProjects.filter { $0.labelID == nil }
-                            if !backupUnl.isEmpty {
-                                ForEach(backupUnl) { p in
-                                    ProjectRowView(
-                                        project: p,
-                                        projectManager: projectManager,
-                                        editingProjects: editingProjects
-                                    )
-                                }
-                                .onMove { idx, off in
-                                    projectManager.moveBackupProjects(
-                                        forLabel: nil,
-                                        indices: idx,
-                                        newOffset: off
-                                    )
-                                }
-                            }
-                            ForEach(projectManager.labels) { lab in
-                                let labelVisible = isSearching
-                                    ? true
-                                    : (projectManager.visibleBackupLabelIDs.isEmpty
-                                       || projectManager.visibleBackupLabelIDs.contains(lab.id))
-                                if labelVisible {
-                                    let grp = backupProjects.filter { $0.labelID == lab.id }
-                                    let isCollapsed = projectManager.collapsedBackupLabelIDs.contains(lab.id)
-                                    if !grp.isEmpty {
-                                        LabelHeaderView(
-                                            label: lab,
-                                            projectManager: projectManager,
-                                            isBackup: true,
-                                            isCollapsed: isCollapsed,
-                                            onToggleCollapse: {
-                                                if isCollapsed {
-                                                    projectManager.collapsedBackupLabelIDs.remove(lab.id)
-                                                } else {
-                                                    projectManager.collapsedBackupLabelIDs.insert(lab.id)
-                                                }
-                                            }
-                                        )
-                                        if !isCollapsed {
-                                            ForEach(grp) { p in
-                                                ProjectRowView(
-                                                    project: p,
-                                                    projectManager: projectManager,
-                                                    editingProjects: editingProjects
-                                                )
-                                            }
-                                            .onMove { idx, off in
-                                                projectManager.moveBackupProjects(
-                                                    forLabel: lab.id,
-                                                    indices: idx,
-                                                    newOffset: off
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .listStyle(PlainListStyle())
-                .environment(\.editMode, $editMode)
-                
-                // ───────────── CREAZIONE PROGETTO & ETICHETTE ─────────────
-                HStack {
-                    TextField("Nuovo progetto", text: $newProjectName)
-                        .font(.title3)
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                    Button(action: {
-                        guard !newProjectName.isEmpty else { return }
-                        projectManager.addProject(name: newProjectName)
-                        newProjectName = ""
-                    }) {
-                        Text("Crea")
-                            .font(.title3)
-                            .foregroundColor(.green)
-                            .padding(8)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.green, lineWidth: 2)
-                            )
-                    }
-                    .contentShape(Rectangle())
-
-                    Button(action: { showEtichette = true }) {
-                        Text("Etichette")
-                            .font(.title3)
-                            .foregroundColor(.red)
-                            .padding(8)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.red, lineWidth: 2)
-                            )
-                    }
-                    .contentShape(Rectangle())
-                }
-                .padding()
-
-                // ───────────── EXPORT / IMPORT ─────────────
-                HStack {
-                    Button(action: { showExportOpts = true }) {
-                        Text("Condividi Monte Ore")
-                            .font(.title3)
-                            .foregroundColor(.purple)
-                            .padding()
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.purple, lineWidth: 2)
-                            )
-                    }
-                    .contentShape(Rectangle())
-
-                    Spacer()
-
-                    Button(action: { showImport = true }) {
-                        Text("Importa File")
-                            .font(.title3)
-                            .foregroundColor(.orange)
-                            .padding()
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.orange, lineWidth: 2)
-                            )
-                    }
-                    .contentShape(Rectangle())
-                }
-                .padding(.horizontal)
             }
             .navigationBarTitle("", displayMode: .inline)
             .toolbar {
@@ -3262,15 +2951,17 @@ struct ProjectManagerView: View {
                         Button(action: { showSettings = true }) {
                             Image(systemName: "gearshape")
                                 .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.black)
+                                .foregroundColor(.primary)
                         }
+                        .accessibilityLabel("Impostazioni")
                         .contentShape(Rectangle())
 
                         Button(action: { showHoursCount = true }) {
                             Image(systemName: "clock")
                                 .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.black)
+                                .foregroundColor(.primary)
                         }
+                        .accessibilityLabel("Conteggio ore")
                         .contentShape(Rectangle())
 
                         Button(action: {
@@ -3278,13 +2969,15 @@ struct ProjectManagerView: View {
                                 showSearch.toggle()
                             }
                             if !showSearch {
+                                isSearchFocused = false
                                 searchText = ""
                             }
                         }) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.black)
+                                .foregroundColor(.primary)
                         }
+                        .accessibilityLabel(showSearch ? "Chiudi ricerca" : "Cerca progetti")
                         .contentShape(Rectangle())
 
                         if showHowButton {
@@ -3316,7 +3009,7 @@ struct ProjectManagerView: View {
                 SettingsSheetView(projectManager: projectManager)
             }
             .sheet(isPresented: $showHoursCount) {
-                HoursCountSheetView(projectManager: projectManager)
+                HoursCountSheetView(projects: projectManager.projects + projectManager.backupProjects, labels: projectManager.labels)
             }
             .sheet(isPresented: $showAnniMostratiBackup) {
                 AnniMostratiSheet(projectManager: projectManager) {
@@ -3338,154 +3031,159 @@ struct ProjectManagerView: View {
             }
             
 
-            // ───────────── DIALOG DI SCELTA EXPORT ─────────────
-            .confirmationDialog("Esporta Monte Ore",
-                                isPresented: $showExportOpts,
-                                titleVisibility: .visible) {
+            .confirmationDialog("Esporta Monte Ore", isPresented: $showExportOpts, titleVisibility: .visible) {
                 Button("Backup (JSON)") {
-                    if let url = projectManager.getExportURL() {
-                        exportFile = ExportFile(url: url)
-                    }
+                    do {
+                        exportFile = ExportFile(url: try projectManager.getExportURL())
+                    } catch { projectManager.operationError = error.localizedDescription }
                 }
-                Button("Esporta CSV monte ore") {
-                    showCSVExportOptions = true
-                }
+                Button("Esporta CSV monte ore") { showCSVExportOptions = true }
                 Button("Annulla", role: .cancel) {}
             }
-
-            // ───────────── MODALE DI SCELTA CSV ─────────────
-            .sheet(isPresented: $showCSVExportOptions) {
+            .sheet(isPresented: $showCSVExportOptions, onDismiss: {
+                if let file = csvToShare {
+                    exportFile = file
+                    csvToShare = nil
+                }
+            }) {
                 CSVExportOptionsView(
                     projectManager: projectManager,
                     onExport: { labelID in
-                        // ➊ pre-warm + cancellazione invisibile
-                        prewarmCSV(labelID)
-                        // ➋ rigenera per l’export vero
-                        if let url = projectManager.getCSVExportURL(labelFilter: labelID) {
-                            exportFile = ExportFile(url: url)
-                        }
+                        do {
+                            csvToShare = ExportFile(url: try projectManager.getCSVExportURL(labelFilter: labelID))
+                        } catch { projectManager.operationError = error.localizedDescription }
                         showCSVExportOptions = false
                     },
-                    onCancel: {
-                        showCSVExportOptions = false
-                    }
+                    onCancel: { showCSVExportOptions = false }
                 )
             }
-
-            // ───────────── SHEET PER L’ACTIVITYVIEW ─────────────
             .sheet(item: $exportFile) { file in
-                ActivityView(activityItems: [file.url])
+                ActivityView(file: file) { projectManager.operationError = $0 }
             }
-
-            // ───────────── IMPORT JSON ─────────────
-            .fileImporter(isPresented: $showImport,
-                          allowedContentTypes: [UTType.json]) { res in
-                switch res {
-                case .success(let url):
-                    guard url.startAccessingSecurityScopedResource() else {
-                        importError = AlertError(
-                            message: "Non è possibile accedere al file."
-                        )
-                        return
-                    }
-                    defer { url.stopAccessingSecurityScopedResource() }
+            .confirmationDialog("Importa dati", isPresented: $showImportOptions, titleVisibility: .visible) {
+                Button("Scegli un file JSON") { showImport = true }
+                Button("Ripristina copia precedente all'ultima importazione") {
                     do {
-                        let data = try Data(contentsOf: url)
-                        let imp = try JSONDecoder()
-                            .decode(ProjectManager.ExportData.self,
-                                    from: data)
-                        pendingImport = imp
+                        pendingImport = try projectManager.readImportCopy()
                         showImportConfirm = true
-                    } catch {
-                        importError = AlertError(
-                            message: "Errore nell'import: \(error)"
-                        )
-                    }
-                case .failure(let err):
-                    importError = AlertError(
-                        message: "Errore: \(err.localizedDescription)"
-                    )
+                    } catch { projectManager.operationError = error.localizedDescription }
                 }
+                Button("Annulla", role: .cancel) {}
             }
-            .alert(item: $importError) { e in
-                Alert(title: Text("Errore"),
-                      message: Text(e.message),
-                      dismissButton: .default(Text("OK")))
+            .fileImporter(isPresented: $showImport, allowedContentTypes: [.json]) { result in
+                do {
+                    pendingImport = try ProjectLibrary.importFile(result.get())
+                    showImportConfirm = true
+                } catch { projectManager.operationError = error.localizedDescription }
             }
-            .sheet(isPresented: $showImportConfirm) {
+            .sheet(isPresented: $showImportConfirm, onDismiss: { pendingImport = nil }) {
                 if let pending = pendingImport {
                     ImportConfirmationView(
-                        message: "Attenzione: sovrascrivere tutto?",
+                        message: "Sostituire tutti i dati con \(pending.projects.count) progetti correnti e \(pending.backupProjects.count) mensilità passate? Verrà conservata una copia dei dati attuali.",
                         importAction: {
-                            // (stessa logica di import originale)…
-                            let docs = FileManager.default
-                                .urls(for: .documentDirectory,
-                                      in: .userDomainMask)[0]
-                            if let files = try? FileManager.default.contentsOfDirectory(
-                                at: docs,
-                                includingPropertiesForKeys: nil) {
-                                for file in files {
-                                    if file.pathExtension == "json"
-                                        && file.lastPathComponent != projectManager.projectsFileName
-                                        && file.lastPathComponent != "labels.json"
-                                        && file.lastPathComponent != projectManager.backupOrderFileName
-                                    {
-                                        try? FileManager.default.removeItem(at: file)
-                                    }
-                                }
+                            if projectManager.importLibrary(pending) {
+                                searchText = ""
+                                showSearch = false
+                                showImportConfirm = false
                             }
-                            projectManager.projects       = pending.projects
-                            projectManager.backupProjects = pending.backupProjects
-                            projectManager.saveProjects()
-                            projectManager.saveBackupOrder()
-                            projectManager.saveBackupProjects()
-                            projectManager.labels         = pending.labels
-                            projectManager.lockedLabelID       = pending.lockedLabelID.flatMap(UUID.init)
-                            projectManager.lockedBackupLabelID = pending.lockedBackupLabelID.flatMap(UUID.init)
-                            if let v = pending.pastMonthsVisible { projectManager.pastMonthsVisible = v }
-                            if let y = pending.selectedBackupYears { projectManager.selectedBackupYears = Set(y) }
-                            if let vb = pending.visibleBackupLabelIDs { projectManager.visibleBackupLabelIDs = Set(vb.compactMap { UUID(uuidString: $0) }) }
-                            if let vc = pending.visibleCurrentLabelIDs { projectManager.visibleCurrentLabelIDs = Set(vc.compactMap { UUID(uuidString: $0) }) }
-                            projectManager.currentProject = projectManager.projects.first
-                            projectManager.saveLabels()
-                            pendingImport = nil
-                            showImportConfirm = false
                         },
-                        cancelAction: {
-                            pendingImport = nil
-                            showImportConfirm = false
-                        }
+                        cancelAction: { showImportConfirm = false }
                     )
-                } else {
-                    Text("Errore: nessun dato da importare.")
+                    .storageErrors(projectManager)
                 }
             }
-
             .sheet(isPresented: $showHow, onDismiss: { showHowButton = false }) {
                 ComeFunzionaSheetView { showHow = false }
             }
-            .onAppear {
-                NotificationCenter.default.addObserver(
-                    forName: Notification.Name("CycleProjectNotification"),
-                    object: nil, queue: .main) { _ in }
+        }
+        .storageErrors(projectManager)
+    }
+}
+
+
+// MARK: - Errori e recupero
+
+extension ProjectLibrary {
+    static func importFile(_ url: URL) throws -> ProjectLibrary {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            return try JSONDecoder().decode(ProjectLibrary.self, from: Data(contentsOf: url))
+        } catch is DecodingError {
+            throw StoreError("Il file non è un backup Monte Ore valido. I dati attuali sono intatti.")
+        }
+    }
+}
+
+private extension View {
+    func storageErrors(_ manager: ProjectManager) -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            if let message = manager.operationError {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(message).font(.subheadline)
+                    Spacer()
+                    Button("Chiudi") { manager.operationError = nil }.foregroundStyle(.white).bold()
+                }
+                .padding().foregroundStyle(.white).background(.red)
             }
         }
     }
+}
 
-    // ───────────── PREWARM CSV ─────────────
-    private func prewarmCSV(_ labelID: UUID?) {
-        guard !csvPrewarmed,
-              let tmpURL = projectManager.getCSVExportURL(labelFilter: labelID)
-        else { return }
-        _ = try? tmpURL.resourceValues(forKeys: [
-            .typeIdentifierKey,
-            .contentTypeKey,
-            .isRegularFileKey
-        ])
-        try? FileManager.default.removeItem(at: tmpURL)
-        csvPrewarmed = true
+private struct RecoveryView: View {
+    @ObservedObject var manager: ProjectManager
+    @State private var chooseFile = false
+    @State private var confirm = false
+    @State private var incoming: ProjectLibrary?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Caricamento non riuscito") {
+                    Text(manager.loadError ?? "")
+                    Text("I dati originali sono stati conservati. Riprova oppure scegli una copia da ripristinare.")
+                    Button("Riprova") { manager.reload() }
+                }
+                Section("Recupero") {
+                    if manager.hasPrevious {
+                        Button("Ripristina l'ultimo salvataggio precedente") {
+                            incoming = nil
+                            confirm = true
+                        }
+                    }
+                    if manager.hasImportCopy {
+                        Button("Ripristina copia precedente all'ultima importazione") {
+                            do {
+                                incoming = try manager.readImportCopy()
+                                confirm = true
+                            } catch { manager.operationError = error.localizedDescription }
+                        }
+                    }
+                    Button("Scegli un backup JSON") { chooseFile = true }
+                }
+            }
+            .navigationTitle("Monte Ore")
+            .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.json]) { result in
+                do {
+                    incoming = try ProjectLibrary.importFile(result.get())
+                    confirm = true
+                } catch { manager.operationError = error.localizedDescription }
+            }
+            .alert("Ripristinare la copia?", isPresented: $confirm) {
+                Button("Annulla", role: .cancel) {}
+                Button("Ripristina") {
+                    manager.operationError = nil
+                    manager.recover(using: incoming)
+                }
+            } message: {
+                Text("Le modifiche successive alla copia potrebbero non essere disponibili. I file originali verranno conservati.")
+            }
+        }
+        .storageErrors(manager)
     }
 }
+
 
 // MARK: - ImportConfirmationView
 struct ImportConfirmationView: View {
@@ -3510,7 +3208,7 @@ struct ImportConfirmationView: View {
 
                 Button(action: importAction) {
                     Text("Importa")
-                        .foregroundColor(.white)
+                        .foregroundColor(.black)
                         .padding()
                         .background(Color.yellow)
                         .cornerRadius(8)
@@ -3554,6 +3252,7 @@ struct NoNotesPromptView: View {
         }
         .padding()
         .background(Color.white)
+        .foregroundStyle(.black)
         .cornerRadius(12)
         .shadow(radius: 8)
     }
@@ -3596,546 +3295,235 @@ struct NonCHoSbattiSheetView: View {
 }
 
 // MARK: - ContentView
+
 struct ContentView: View {
-    @ObservedObject var projectManager = ProjectManager()
-
-    @State private var showManager  = false
+    @ObservedObject var projectManager: ProjectManager
+    @State private var showManager = false
     @State private var showNoSbatti = false
-    @State private var showMedal    = false
-    @State private var isEditingNote = false
-
-    @State private var scrollTrigger = UUID()
+    @State private var showMedal = false
+    // La selezione può cambiare in un'altra finestra mentre la nota rimane aperta.
+    @State private var editingProject: Project?
+    private var isEditingNote: Bool { editingProject != nil }
     @State private var showHomeSearch = false
     @State private var homeSearchCurrent = ""
     @State private var homeSearchBackup = ""
     @FocusState private var isHomeSearchFocused: Bool
-
     @AppStorage("medalAwarded") private var medalAwarded = false
 
-    var body: some View {
-        GeometryReader { geo in
-            let isLand   = geo.size.width > geo.size.height
-            let noProj   = projectManager.currentProject == nil
-            let isBackup = projectManager.currentProject.flatMap {
-                  proj in projectManager.backupProjects.first(
-                     where: { $0.id == proj.id })
-                } != nil
-            let pigiaSize: CGFloat = isLand ? 100 : 140
-            let lockSize: CGFloat = isLand ? 50 : 70
-            let lensSize: CGFloat = isLand ? 44 : 60
-            let searchBarOffset: CGFloat = (showHomeSearch && !noProj)
-                ? (isLand ? 60 : 80)
-                : 0
-            let baseNoteHeight: CGFloat = isLand
-                ? geo.size.height * 0.4
-                : geo.size.height * 0.6
-            let noteHeight: CGFloat = max(140, baseNoteHeight - searchBarOffset)
+    private var searchText: Binding<String> {
+        projectManager.isBackup ? $homeSearchBackup : $homeSearchCurrent
+    }
 
-            ZStack {
-                Color(hex: "#54c0ff").edgesIgnoringSafeArea(.all)
+    private var query: String {
+        showHomeSearch ? searchText.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+    }
 
-                VStack(spacing: 20) {
-                    if noProj {
-                        NoNotesPromptView(
-                          onOk:    { showManager = true },
-                          onNonCHoSbatti: { showNoSbatti = true })
-                    } else {
-                        if let proj = projectManager.currentProject {
-                            NoteView(
-                            project: proj,
-                            projectManager: projectManager,
-                            isEditingNote: $isEditingNote,
-                            scrollTrigger: $scrollTrigger)  // ← NUOVO binding
-                            .frame(
-                            width: isLand ? geo.size.width
-                                            : geo.size.width - 40,
-                            height: noteHeight)
-                        }
-                    }
+    private func closeSearch() {
+        isHomeSearchFocused = false
+        searchText.wrappedValue = ""
+        showHomeSearch = false
+    }
 
-                    if showHomeSearch && !noProj {
-                        let searchBinding = Binding<String>(
-                            get: { isBackup ? homeSearchBackup : homeSearchCurrent },
-                            set: { newVal in
-                                if isBackup {
-                                    homeSearchBackup = newVal
-                                } else {
-                                    homeSearchCurrent = newVal
-                                }
-                            }
-                        )
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundColor(.black)
-                            TextField("Filtra per titolo, note o data", text: searchBinding)
-                                .textFieldStyle(RoundedBorderTextFieldStyle())
-                                .disableAutocorrection(true)
-                                .autocapitalization(.none)
-                                .focused($isHomeSearchFocused)
-                            if !searchBinding.wrappedValue.isEmpty {
-                                Button(action: { searchBinding.wrappedValue = "" }) {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(.gray)
-                                }
-                                .buttonStyle(PlainButtonStyle())
-                            }
-                            Button(action: {
-                                showHomeSearch = false
-                                isHomeSearchFocused = false
-                                clearHomeSearchText(forBackup: isBackup)
-                            }) {
-                                Text("Chiudi")
-                                    .foregroundColor(.blue)
-                            }
-                        }
-                        .padding(.horizontal)
-                        .toolbar {
-                            ToolbarItemGroup(placement: .keyboard) {
-                                Spacer()
-                                Button("Fine") {
-                                    isHomeSearchFocused = false
-                                }
-                                .foregroundColor(.blue)
-                            }
-                        }
-                    }
+    private func reconcileSearch(in matches: [Project]) {
+        guard !isEditingNote, !showManager, !query.isEmpty else { return }
+        if let first = matches.first, !matches.contains(where: { $0.id == projectManager.currentID }) {
+            projectManager.select(first)
+        }
+    }
 
-                    // —— NEW: lock button + Pigia/Torna ——
-                    GeometryReader { rowGeo in
-                        let sideWidth = max(0, (rowGeo.size.width - pigiaSize) / 2)
-                        HStack(spacing: 0) {
-                            ZStack(alignment: .leading) {
-                                // unlock button if showing a locked label (and only if labelled)
-                                if let cur = projectManager.currentProject,
-                                let lid = cur.labelID,
-                                (projectManager.lockedLabelID == lid
-                                    || projectManager.lockedBackupLabelID == lid)
-                                {
-                                    Button(action: {
-                                        if projectManager.lockedLabelID == lid {
-                                            projectManager.lockedLabelID = nil
-                                        }
-                                        if projectManager.lockedBackupLabelID == lid {
-                                            projectManager.lockedBackupLabelID = nil
-                                        }
-                                        projectManager.cleanupEmptyLock()
-                                    }) {
-                                        Image(systemName: "lock.fill")
-                                            .font(.title)
-                                            .foregroundColor(.black)
-                                            .frame(width: lockSize,
-                                                height: lockSize)
-                                            .background(Circle().fill(Color.white))
-                                    }
-                                    .contentShape(Rectangle())
-                                    .disabled(isEditingAnyProject())  // ← NUOVO
-                                }
-                            }
-                            .frame(width: sideWidth, alignment: .leading)
-
-                            ZStack {
-                                Button(action: { mainButtonTapped() }) {
-                                    Text("Pigia il tempo")
-                                        .font(.title2)
-                                        .foregroundColor(.white)
-                                        .frame(width: pigiaSize,
-                                            height: pigiaSize)
-                                        .background(Circle().fill(Color.black))
-                                }
-                                .disabled(isBackup || projectManager.currentProject == nil || isEditingAnyProject())  // ← MODIFICATO
-
-                                if isBackup {
-                                    Button(action: {
-                                        let lockedC = projectManager.lockedLabelID
-                                        let visibleSet = projectManager.visibleCurrentLabelIDs
-                                        let lockVisible = lockedC != nil
-                                            && (visibleSet.isEmpty || visibleSet.contains(lockedC!))
-                                        if lockVisible,
-                                           let lockedId = lockedC,
-                                           let first = projectManager.projects.first(
-                                            where: { $0.labelID == lockedId })
-                                        {
-                                            projectManager.currentProject = first
-                                        } else {
-                                            if let firstVisible = projectManager.displayedCurrentProjects().first {
-                                                projectManager.currentProject = firstVisible
-                                            } else {
-                                                projectManager.currentProject = projectManager.projects.first
-                                            }
-                                            if lockedC != nil && !lockVisible {
-                                                projectManager.lockedLabelID = nil
-                                            }
-                                        }
-                                        projectManager.lockedBackupLabelID = nil
-                                    }) {
-                                        Text("Torna ai progetti correnti")
-                                            .multilineTextAlignment(.center)
-                                            .foregroundColor(.black)
-                                            .frame(width: pigiaSize,
-                                                height: pigiaSize)
-                                            .background(Circle().fill(Color(hex: "#54c0ff")))
-                                    }
-                                    .contentShape(Rectangle())
-                                    .disabled(isEditingAnyProject())  // ← NUOVO
-                                }
-                            }
-                            .frame(width: pigiaSize)
-
-                            ZStack {
-                                Button(action: {
-                                    let newValue = !showHomeSearch
-                                    withAnimation {
-                                        showHomeSearch = newValue
-                                    }
-                            if newValue {
-                                applyHomeSearchIfNeeded(forBackup: isBackup)
-                            } else {
-                                isHomeSearchFocused = false
-                                clearHomeSearchText(forBackup: isBackup)
-                            }
-                                }) {
-                                    Image(systemName: "magnifyingglass")
-                                        .font(.system(size: isLand ? 18 : 22, weight: .bold))
-                                        .foregroundColor(.black)
-                                        .frame(width: lensSize,
-                                               height: lensSize)
-                                        .background(Circle().fill(Color.white))
-                                        .overlay(
-                                            Circle().stroke(Color.black, lineWidth: 2)
-                                        )
-                                }
-                                .contentShape(Rectangle())
-                                .disabled(isEditingAnyProject())
-                            }
-                            .frame(width: sideWidth, alignment: .center)
-                        }
-                    }
-                    .frame(height: pigiaSize)
-
-                    // Gestione Progetti & Split Arrows
-                    HStack {
-                        Button(action: { showManager = true }) {
-                            Text("Gestione\nProgetti")
-                                .font(.headline)
-                                .multilineTextAlignment(.center)
-                                .foregroundColor(.black)
-                                .frame(width: isLand ? 90 : 140,
-                                    height: isLand ? 100 : 140)
-                                .background(Circle().fill(Color.white))
-                                .overlay(
-                                Circle().stroke(Color.black, lineWidth: 2))
-                        }
-                        .contentShape(Rectangle())
-
-                        Spacer()
-
-                        ZStack {
-                            Circle()
-                                .fill(Color.yellow)
-                                .frame(width: isLand ? 90 : 140,
-                                    height: isLand ? 90 : 140)
-                                .overlay(
-                                Rectangle()
-                                    .frame(width: isLand ? 90 : 140,
-                                        height: 1),
-                                alignment: .center
-                                )
-
-                            VStack(spacing: 0) {
-                                Button(action: previousProject) {
-                                    Color.clear
-                                }
-                                .frame(height: isLand ? 45 : 70)
-                                .disabled(isEditingAnyProject() || homeSearchHasNoResults(isBackup: isBackup))  // ← NUOVO
-
-                                Button(action: cycleProject) {
-                                    Color.clear
-                                }
-                                .frame(height: isLand ? 45 : 70)
-                                .disabled(isEditingAnyProject() || homeSearchHasNoResults(isBackup: isBackup))  // ← NUOVO
-                            }
-
-                            VStack {
-                                Image(systemName: "chevron.up")
-                                    .font(.title2)
-                                    .padding(.top, 16)
-                                Spacer()
-                                Image(systemName: "chevron.down")
-                                    .font(.title2)
-                                    .padding(.bottom, 16)
-                            }
-                        }
-                        // ** slight right shift for perfect symmetry **
-                        .offset(x: 30)
-                        .overlay(
-                        Circle().stroke(Color.black, lineWidth: 2).offset(x: 30))
-                    }
-                    .padding(.horizontal, isLand ? 10 : 30)
-                    .padding(.bottom, isLand ? 0 : 30)
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundColor(.black)
+            TextField("Filtra per titolo, note o data", text: searchText)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .focused($isHomeSearchFocused)
+            if !searchText.wrappedValue.isEmpty {
+                Button(action: { searchText.wrappedValue = "" }) {
+                    Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
                 }
+                .accessibilityLabel("Cancella filtro")
+            }
+            Button("Chiudi", action: closeSearch).foregroundColor(.blue)
+        }
+        .padding(.horizontal)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if isHomeSearchFocused {
+                    Spacer()
+                    Button("Fine") { isHomeSearchFocused = false }.foregroundColor(.blue)
+                }
+            }
+        }
+    }
 
+    private func timerRow(size: CGFloat, backup: Bool) -> some View {
+        HStack(spacing: 0) {
+            ZStack {
+                if projectManager.lock(backup: backup) != nil {
+                    Button(action: {
+                        if backup { projectManager.setPreference(\.lockedBackupLabelID, nil) }
+                        else { projectManager.setPreference(\.lockedLabelID, nil) }
+                    }) {
+                        Image(systemName: "lock.fill")
+                            .font(.title)
+                            .frame(width: size / 2, height: size / 2)
+                            .background(.white, in: Circle())
+                    }
+                    .accessibilityLabel("Sblocca etichetta")
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            if backup {
+                Button(action: projectManager.returnToCurrent) {
+                    Text("Torna ai progetti correnti")
+                        .multilineTextAlignment(.center)
+                        .frame(width: size, height: size)
+                }
+            } else {
+                Button(action: { projectManager.tapTimer() }) {
+                    Text("Pigia il tempo")
+                        .font(size < 100 ? .headline : .title2)
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(.white)
+                        .frame(width: size, height: size)
+                        .background(.black, in: Circle())
+                }
+                .disabled(projectManager.currentProject == nil)
+            }
+
+            Button(action: {
+                withAnimation {
+                    if showHomeSearch { closeSearch() }
+                    else { showHomeSearch = true }
+                }
+            }) {
+                let lens = max(44, size * 3 / 7)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: size < 120 ? 18 : 22, weight: .bold))
+                    .frame(width: lens, height: lens)
+                    .background(.white, in: Circle())
+                    .overlay(Circle().stroke(.black, lineWidth: 2))
+            }
+            .accessibilityLabel(showHomeSearch ? "Chiudi filtro" : "Filtra progetti")
+            .disabled(projectManager.currentProject == nil)
+            .frame(maxWidth: .infinity)
+        }
+        .foregroundColor(.black)
+        .frame(height: size)
+    }
+
+    private func lowerRow(size: CGFloat, list: [Project]) -> some View {
+        HStack {
+            Button(action: { showManager = true }) {
+                Text("Gestione\nProgetti")
+                    .font(size < 94 ? .subheadline.bold() : .headline)
+                    .multilineTextAlignment(.center)
+                    .frame(width: size, height: size)
+                    .background(.white, in: Circle())
+                    .overlay(Circle().stroke(.black, lineWidth: 2))
+            }
+            Spacer()
+            VStack(spacing: 0) {
+                ForEach([-1, 1], id: \.self) { direction in
+                    Button(action: { projectManager.step(direction, in: list) }) {
+                        Image(systemName: direction < 0 ? "chevron.up" : "chevron.down")
+                            .font(.title2)
+                            .frame(width: size, height: size / 2)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(direction < 0 ? "Progetto precedente" : "Progetto successivo")
+                }
+            }
+            .background(.yellow, in: Circle())
+            .overlay(Rectangle().frame(height: 1).allowsHitTesting(false))
+            .overlay(Circle().stroke(.black, lineWidth: 2).allowsHitTesting(false))
+            .disabled(list.isEmpty)
+            .opacity(list.isEmpty ? 0.55 : 1)
+        }
+        .foregroundColor(.black)
+        .padding(.horizontal, size < 120 ? 16 : 30)
+    }
+
+    var body: some View {
+        let backup = projectManager.isBackup
+        let list = projectManager.navigationProjects(backup: backup, query: query)
+        GeometryReader { geo in
+            let compact = geo.size.height < 550
+            let size: CGFloat = compact ? min(94, max(80, geo.size.height * 0.235)) : min(140, (geo.size.width - 56) / 2)
+            let spacing: CGFloat = compact ? 6 : 16
+            let typingInLandscape = isHomeSearchFocused && geo.size.height < 270
+            VStack(spacing: spacing) {
+                if let project = editingProject ?? projectManager.currentProject {
+                    NoteView(project: project, projectManager: projectManager, compact: compact,
+                             editingProject: $editingProject)
+                        .environment(\.colorScheme, .light)
+                        .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                        .clipped()
+                        .padding(.horizontal, compact || isEditingNote ? 6 : 20)
+                } else {
+                    NoNotesPromptView(onOk: { showManager = true }, onNonCHoSbatti: { showNoSbatti = true })
+                        .frame(maxHeight: .infinity)
+                }
+                if showHomeSearch && projectManager.currentID != nil && !isEditingNote {
+                    searchBar
+                    if !query.isEmpty && list.isEmpty {
+                        Text("Nessun risultato").font(.caption).foregroundStyle(.black)
+                    }
+                }
+                if !isEditingNote && !typingInLandscape {
+                    timerRow(size: size, backup: backup)
+                    lowerRow(size: size, list: list)
+                }
+            }
+            .padding(.vertical, compact ? 4 : 12)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .background(Color(hex: "#54c0ff").ignoresSafeArea())
+            .overlay {
                 if showMedal {
-                    PopupView(
-                      message: "Congratulazioni! Hai guadagnato la medaglia “Sbattimenti zero eh”")
+                    PopupView(message: "Congratulazioni! Hai guadagnato la medaglia “Sbattimenti zero eh”")
                         .transition(.scale)
                 }
             }
-            .sheet(isPresented: $showManager) {
-                ProjectManagerView(projectManager: projectManager)
-            }
-            .sheet(isPresented: $showNoSbatti) {
-                NonCHoSbattiSheetView {
-                    if !medalAwarded {
-                        medalAwarded = true
-                        showMedal = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-                            withAnimation { showMedal = false }
-                        }
+        }
+        .storageErrors(projectManager)
+        .sheet(isPresented: $showManager) {
+            ProjectManagerView(projectManager: projectManager)
+        }
+        .sheet(isPresented: $showNoSbatti) {
+            NonCHoSbattiSheetView {
+                if !medalAwarded {
+                    medalAwarded = true
+                    showMedal = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                        withAnimation { showMedal = false }
                     }
-                    showNoSbatti = false
                 }
-            }
-            .onChange(of: homeSearchCurrent) { _, _ in
-                applyHomeSearchIfNeeded(forBackup: false)
-            }
-            .onChange(of: homeSearchBackup) { _, _ in
-                applyHomeSearchIfNeeded(forBackup: true)
-            }
-            .onChange(of: projectManager.currentProject?.id) { _, _ in
-                if showHomeSearch {
-                    applyHomeSearchIfNeeded(forBackup: isCurrentProjectBackup())
-                }
+                showNoSbatti = false
             }
         }
+        .onChange(of: query) { reconcileSearch(in: list) }
+        .onChange(of: projectManager.currentID) { reconcileSearch(in: list) }
+        .onChange(of: list.map(\.id)) { reconcileSearch(in: list) }
+        .onChange(of: showManager) { reconcileSearch(in: list) }
+        .onChange(of: isEditingNote) { reconcileSearch(in: list) }
     }
-
-    private func isCurrentProjectBackup() -> Bool {
-        guard let cur = projectManager.currentProject else { return false }
-        return projectManager.backupProjects.contains { $0.id == cur.id }
-    }
-
-    private func homeSearchQuery(forBackup: Bool) -> String {
-        let text = forBackup ? homeSearchBackup : homeSearchCurrent
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func isHomeSearchActive(forBackup: Bool) -> Bool {
-        showHomeSearch && !homeSearchQuery(forBackup: forBackup).isEmpty
-    }
-
-    private func matchesHomeSearch(_ project: Project, query: String) -> Bool {
-        if project.name.localizedCaseInsensitiveContains(query) {
-            return true
-        }
-        return project.noteRows.contains {
-            $0.note.localizedCaseInsensitiveContains(query)
-            || $0.giorno.localizedCaseInsensitiveContains(query)
-        }
-    }
-
-    private func applyCollapsedFilter(_ list: [Project], isBackup: Bool) -> [Project] {
-        guard !projectManager.cycleIncludesCollapsedLabels else { return list }
-        let collapsed = isBackup
-            ? projectManager.collapsedBackupLabelIDs
-            : projectManager.collapsedCurrentLabelIDs
-        return list.filter {
-            $0.labelID == nil || !collapsed.contains($0.labelID!)
-        }
-    }
-
-    private func baseProjectsForSearch(isBackup: Bool) -> [Project] {
-        if isBackup {
-            var list = projectManager.displayedBackupProjects()
-            if let lockedB = projectManager.lockedBackupLabelID {
-                list = list.filter { $0.labelID == lockedB }
-            }
-            return applyCollapsedFilter(list, isBackup: true)
-        } else {
-            var list = projectManager.displayedCurrentProjects()
-            if let lockedC = projectManager.lockedLabelID {
-                list = list.filter { $0.labelID == lockedC }
-            }
-            return applyCollapsedFilter(list, isBackup: false)
-        }
-    }
-
-    private func filteredProjectsForSearch(isBackup: Bool) -> [Project] {
-        let query = homeSearchQuery(forBackup: isBackup)
-        guard !query.isEmpty else { return [] }
-        return baseProjectsForSearch(isBackup: isBackup).filter {
-            matchesHomeSearch($0, query: query)
-        }
-    }
-
-    private func homeSearchHasNoResults(isBackup: Bool) -> Bool {
-        guard isHomeSearchActive(forBackup: isBackup) else { return false }
-        return filteredProjectsForSearch(isBackup: isBackup).isEmpty
-    }
-
-    private func applyHomeSearchIfNeeded(forBackup: Bool) {
-        guard showHomeSearch else { return }
-        guard forBackup == isCurrentProjectBackup() else { return }
-        let query = homeSearchQuery(forBackup: forBackup)
-        guard !query.isEmpty else { return }
-        let results = filteredProjectsForSearch(isBackup: forBackup)
-        guard !results.isEmpty else { return }
-        if let cur = projectManager.currentProject,
-           results.contains(where: { $0.id == cur.id }) {
-            return
-        }
-        projectManager.currentProject = results[0]
-        scrollTrigger = UUID()
-    }
-
-    private func clearHomeSearchText(forBackup: Bool) {
-        if forBackup {
-            homeSearchBackup = ""
-        } else {
-            homeSearchCurrent = ""
-        }
-    }
-
-    private func cycleProject() {
-        guard let cur = projectManager.currentProject else { return }
-        let isBackup = projectManager.backupProjects.contains { $0.id == cur.id }
-
-        if isHomeSearchActive(forBackup: isBackup) {
-            let arr = filteredProjectsForSearch(isBackup: isBackup)
-            if arr.isEmpty { return }
-            if !arr.contains(where: { $0.id == cur.id }) {
-                projectManager.currentProject = arr[0]
-                scrollTrigger = UUID()
-                return
-            }
-            guard let idx = arr.firstIndex(where: { $0.id == cur.id }),
-                  arr.count > 1
-            else { return }
-            projectManager.currentProject = arr[(idx + 1) % arr.count]
-            scrollTrigger = UUID()
-            return
-        }
-
-        if isBackup, let lockedB = projectManager.lockedBackupLabelID {
-            let arr = applyCollapsedFilter(
-                projectManager.backupProjects.filter { $0.labelID == lockedB },
-                isBackup: true
-            )
-            guard let idx = arr.firstIndex(where: { $0.id == cur.id }), arr.count > 1 else { return }
-            projectManager.currentProject = arr[(idx + 1) % arr.count]
-            return
-        }
-        if !isBackup, let lockedC = projectManager.lockedLabelID {
-            let arr = applyCollapsedFilter(
-                projectManager.projects.filter { $0.labelID == lockedC },
-                isBackup: false
-            )
-            guard let idx = arr.firstIndex(where: { $0.id == cur.id }), arr.count > 1 else { return }
-            projectManager.currentProject = arr[(idx + 1) % arr.count]
-            return
-        }
-
-        let arr = isBackup
-            ? applyCollapsedFilter(projectManager.displayedBackupProjects(), isBackup: true)
-            : applyCollapsedFilter(projectManager.displayedCurrentProjects(), isBackup: false)
-        guard let idx = arr.firstIndex(where: { $0.id == cur.id }), arr.count > 1 else { return }
-        projectManager.currentProject = arr[(idx + 1) % arr.count]
-        scrollTrigger = UUID()
-    }
-
-    private func previousProject() {
-        guard let cur = projectManager.currentProject else { return }
-        let isBackup = projectManager.backupProjects.contains { $0.id == cur.id }
-
-        if isHomeSearchActive(forBackup: isBackup) {
-            let arr = filteredProjectsForSearch(isBackup: isBackup)
-            if arr.isEmpty { return }
-            if !arr.contains(where: { $0.id == cur.id }) {
-                projectManager.currentProject = arr[0]
-                scrollTrigger = UUID()
-                return
-            }
-            guard let idx = arr.firstIndex(where: { $0.id == cur.id }),
-                  arr.count > 1
-            else { return }
-            projectManager.currentProject = arr[(idx - 1 + arr.count) % arr.count]
-            scrollTrigger = UUID()
-            return
-        }
-
-        if isBackup, let lockedB = projectManager.lockedBackupLabelID {
-            let arr = applyCollapsedFilter(
-                projectManager.backupProjects.filter { $0.labelID == lockedB },
-                isBackup: true
-            )
-            guard let idx = arr.firstIndex(where: { $0.id == cur.id }), arr.count > 1 else { return }
-            projectManager.currentProject = arr[(idx - 1 + arr.count) % arr.count]
-            return
-        }
-        if !isBackup, let lockedC = projectManager.lockedLabelID {
-            let arr = applyCollapsedFilter(
-                projectManager.projects.filter { $0.labelID == lockedC },
-                isBackup: false
-            )
-            guard let idx = arr.firstIndex(where: { $0.id == cur.id }), arr.count > 1 else { return }
-            projectManager.currentProject = arr[(idx - 1 + arr.count) % arr.count]
-            return
-        }
-
-        let arr = isBackup
-            ? applyCollapsedFilter(projectManager.displayedBackupProjects(), isBackup: true)
-            : applyCollapsedFilter(projectManager.displayedCurrentProjects(), isBackup: false)
-        guard let idx = arr.firstIndex(where: { $0.id == cur.id }), arr.count > 1 else { return }
-        projectManager.currentProject = arr[(idx - 1 + arr.count) % arr.count]
-        scrollTrigger = UUID()
-    }
-
-    private func mainButtonTapped() {
-        guard let proj = projectManager.currentProject else {
-            playSound(success: false)
-            return
-        }
-        if projectManager.backupProjects.contains(where: { $0.id == proj.id }) { return }
-        let now = Date()
-        let df = DateFormatter(); df.locale = Locale(identifier: "it_IT")
-        df.dateFormat = "EEEE dd/MM/yy"
-        let giornoStr = df.string(from: now).capitalized
-        let tf = DateFormatter(); tf.locale = Locale(identifier: "it_IT")
-        tf.dateFormat = "HH:mm"
-        let timeStr = tf.string(from: now)
-        projectManager.backupCurrentProjectIfNeeded(
-          proj, currentDate: now, currentGiorno: giornoStr)
-        if proj.noteRows.isEmpty
-           || proj.noteRows.last?.giorno != giornoStr
-        {
-            proj.noteRows.append(
-              NoteRow(giorno: giornoStr, orari: timeStr + "-", note: ""))
-        } else {
-            var last = proj.noteRows.removeLast()
-            if last.orari.hasSuffix("-") {
-                last.orari += timeStr
-            } else {
-                last.orari += " " + timeStr + "-"
-            }
-            proj.noteRows.append(last)
-        }
-        projectManager.saveProjects()
-        playSound(success: true)
-    }
-
-    private func playSound(success: Bool) {
-        // Implement AVFoundation if desired
-    }
-
-    private func isEditingAnyProject() -> Bool {
-        return isEditingNote
-    }
-
 }
 
 // MARK: - App Entry
 @main
 struct MyTimeTrackerApp: App {
+    @StateObject private var projectManager = ProjectManager()
+
     var body: some Scene {
-        WindowGroup { ContentView() }
+        WindowGroup {
+            if projectManager.loadError != nil {
+                RecoveryView(manager: projectManager)
+            } else {
+                ContentView(projectManager: projectManager)
+            }
+        }
     }
 }
