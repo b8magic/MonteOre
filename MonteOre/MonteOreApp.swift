@@ -157,6 +157,16 @@ struct ProjectLabel: Identifiable, Codable, Equatable {
     var weeklyGoalMinutes: Int?
     var monthlyGoalMinutes: Int?
 
+    // WidgetKit riceve solo il colore RGB, nei formati già usati dalla libreria.
+    var liveRGB: UInt32? {
+        let hex = color.trimmingCharacters(in: .alphanumerics.inverted)
+        guard [3, 6, 8].contains(hex.count), hex.allSatisfy(\.isHexDigit) else { return nil }
+        if hex.count == 3 {
+            return UInt32(hex.map { "\($0)\($0)" }.joined(), radix: 16)
+        }
+        return UInt32(hex.suffix(6), radix: 16)
+    }
+
     // Il pallino mantiene la tinta scelta. Il testo deve restare leggibile anche in modalità scura.
     var titleColor: Color {
         let tint = UIColor(Color(hex: color))
@@ -4565,7 +4575,7 @@ final class TimerRuntime: ObservableObject {
         }
         let timers = manager.activeTimers(now: now)
         guard manager.loadError == nil, enabled, authorized, installed,
-              let state = Self.state(for: timers) else {
+              let state = Self.state(for: timers, labels: manager.labels) else {
             for activity in activities { await activity.end(nil, dismissalPolicy: .immediate) }
             return
         }
@@ -4584,12 +4594,13 @@ final class TimerRuntime: ObservableObject {
         }
     }
 
-    nonisolated static func state(for timers: [WorkInterval]) -> MonteOreAttributes.ContentState? {
+    nonisolated static func state(for timers: [WorkInterval], labels: [ProjectLabel] = []) -> MonteOreAttributes.ContentState? {
         guard let item = timers.first, let start = item.startedAt, let threshold = item.confirmationDate else { return nil }
-        // ActivityKit limita a 4 KB il contenuto. Non inviamo mai il testo delle note.
+        // Limite di 4 KB: niente immagini, nomi delle etichette o note nel contenuto.
+        let rgb = labels.first(where: { $0.id == item.labelID })?.liveRGB
         let name = String(item.projectName.unicodeScalars.prefix(128))
         return .init(intervalID: item.id, projectName: name, startedAt: start,
-                     confirmAfter: threshold, otherCount: timers.count - 1)
+                     confirmAfter: threshold, otherCount: timers.count - 1, labelRGB: rgb)
     }
 }
 

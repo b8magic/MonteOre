@@ -11,6 +11,8 @@ struct MonteOreAttributes: ActivityAttributes {
         let startedAt: Date
         let confirmAfter: Date
         let otherCount: Int
+        // Facoltativo anche per le attività avviate prima dell'aggiornamento.
+        var labelRGB: UInt32?
 
         var confirmationURL: URL {
             MonteOreAttributes.timersURL.appending(queryItems: [URLQueryItem(name: "conferma", value: intervalID)])

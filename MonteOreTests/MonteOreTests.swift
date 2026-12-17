@@ -744,6 +744,46 @@ final class MonteOreTests: XCTestCase {
         XCTAssertEqual(open().library, reopened.library)
     }
 
+    func testLiveActivityTracksLabelChangesWithoutExposingNotesOrLabelNames() throws {
+        let now = day(2026, 3, 22, 10)
+        let pm = open()
+        XCTAssertTrue(pm.addLabel(title: "Privata", color: "#123"))
+        let label = try XCTUnwrap(pm.labels.first)
+        XCTAssertTrue(pm.addProject(name: "Escursione", labelID: label.id))
+        var first = row("22/03/26", "08:40-")
+        first.note = "Promemoria riservato"
+        XCTAssertTrue(pm.saveRows([first], for: try XCTUnwrap(pm.currentProject)))
+        func snapshot() throws -> MonteOreAttributes.ContentState {
+            try XCTUnwrap(TimerRuntime.state(for: pm.activeTimers(now: now), labels: pm.labels))
+        }
+        let old = try snapshot()
+        XCTAssertEqual(old.labelRGB, 0x112233)
+        XCTAssertTrue(pm.updateLabel(label) { $0.color = "#00D6AB" })
+        let updated = try snapshot()
+        XCTAssertEqual(updated.labelRGB, 0x00D6AB)
+        XCTAssertEqual(old.intervalID, updated.intervalID)
+        XCTAssertNotEqual(old, updated)
+        let data = try JSONEncoder().encode(updated)
+        XCTAssertLessThan(data.count, 4096)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(label.title))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(first.note))
+        XCTAssertTrue(pm.addProject(name: "Altro"))
+        XCTAssertTrue(pm.tapTimer(now: now))
+        XCTAssertNil(try snapshot().labelRGB)
+        XCTAssertTrue(pm.stopTimer(try snapshot().intervalID, now: now))
+        XCTAssertEqual(try snapshot(), updated)
+    }
+
+    func testLiveActivityDecodesPreviousPayloadAndLegacyColors() throws {
+        XCTAssertEqual(ProjectLabel(title: "Bianco", color: "#FFFFFFFF").liveRGB, 0xFFFFFF)
+        XCTAssertEqual(ProjectLabel(title: "Nero", color: "000000").liveRGB, 0)
+        XCTAssertNil(ProjectLabel(title: "Incompleto", color: "#fg0").liveRGB)
+        let previous = Data(#"{"intervalID":"abc","projectName":"Test","startedAt":1,"confirmAfter":86401,"otherCount":0}"#.utf8)
+        let decoded = try JSONDecoder().decode(MonteOreAttributes.ContentState.self, from: previous)
+        XCTAssertEqual(decoded.intervalID, "abc")
+        XCTAssertNil(decoded.labelRGB)
+    }
+
     func testFutureOrMalformedOpenIntervalsAreNotActive() {
         let p = Project(name: "Dati", noteRows: [
             row("31/02/26", "08:00-"), row("27/3", "08:00-"), row("1/1/27", "08:00-"),
