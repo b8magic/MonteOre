@@ -70,8 +70,9 @@ struct NoteRow: Identifiable, Codable, Equatable {
     var note: String = ""
     // I secondi distinguono due partenze nello stesso minuto. Il registro resta in HH:mm.
     var timerStartedAt: Date?
+    var reported: ReportStamp?
 
-    enum CodingKeys: String, CodingKey { case id, giorno, orari, note, timerStartedAt }
+    enum CodingKeys: String, CodingKey { case id, giorno, orari, note, timerStartedAt, reported }
 
     init(giorno: String, orari: String, note: String = "") {
         self.giorno = giorno; self.orari = orari; self.note = note
@@ -83,6 +84,7 @@ struct NoteRow: Identifiable, Codable, Equatable {
         orari  = try c.decode(String.self, forKey: .orari)
         note   = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         timerStartedAt = try c.decodeIfPresent(Date.self, forKey: .timerStartedAt)
+        reported = try c.decodeIfPresent(ReportStamp.self, forKey: .reported)
     }
 
     var segments: [TimeSegment] {
@@ -195,6 +197,13 @@ enum NoteDay {
     )
 
     static var calendar: Calendar { Calendar(identifier: .gregorian) }
+
+    // I registri contano i minuti dell'orologio locale anche al cambio dell'ora.
+    static func minute(_ time: Date, on day: Date) -> Int {
+        let cal = calendar
+        let days = cal.dateComponents([.day], from: day, to: cal.startOfDay(for: time)).day ?? 0
+        return days * 1440 + cal.component(.hour, from: time) * 60 + cal.component(.minute, from: time)
+    }
 
     static var allowedDates: ClosedRange<Date> {
         let cal = calendar
@@ -343,9 +352,7 @@ struct WorkInterval: Identifiable, Equatable {
     // Come le note, usiamo minuti civili. Un termine alle 01:29 del
     // giorno dopo va scritto 25:29, anche al cambio di mese o di anno.
     func endMinute(at now: Date) -> Int {
-        let cal = NoteDay.calendar
-        let days = cal.dateComponents([.day], from: day, to: cal.startOfDay(for: now)).day ?? 0
-        return days * 1440 + cal.component(.hour, from: now) * 60 + cal.component(.minute, from: now)
+        NoteDay.minute(now, on: day)
     }
 
     func elapsed(at now: Date) -> Int {
@@ -385,12 +392,96 @@ struct WorkInterval: Identifiable, Equatable {
     }
 }
 
+// La pressione prolungata conserva l'azione mostrata: una conferma tardiva
+// non deve mai riavviare un cronometro già fermato dalla Live Activity.
+struct DelayedPunch: Identifiable {
+    let project: Project
+    let day: Date
+    let timer: WorkInterval?
+    let closed: [TimeSegment]
+    var id: UUID { project.id }
+    var action: String { timer == nil ? "Avvia" : "Ferma" }
+
+    func duration(at time: Date, now: Date) -> Int {
+        timer?.elapsed(at: time) ?? max(0, NoteDay.minute(now, on: day) - NoteDay.minute(time, on: day))
+    }
+
+    func problem(at time: Date, now: Date) -> String? {
+        let calendar = NoteDay.calendar
+        guard day == calendar.startOfDay(for: now) else { return "È cambiato il giorno. Riapri «Pigia il tempo»." }
+        guard time >= day, time <= now else { return "Scegli un orario di oggi, non nel futuro." }
+        let minute = NoteDay.minute(time, on: day)
+        if let timer {
+            guard timer.isActive(at: time), minute >= timer.segment.start else {
+                return "L'orario precede l'avvio delle \(TimeSegment.clock(timer.segment.start))."
+            }
+            if timer.needsConfirmation(at: now) { return "Dopo 24 ore usa «Ferma» nei cronometri attivi." }
+        } else {
+            let current = NoteDay.minute(now, on: day)
+            guard minute <= current else { return "Con il cambio dell'ora scegli un orario precedente." }
+            if closed.contains(where: { $0.duration > 0 && $0.start < current && ($0.end ?? 0) > minute }) {
+                return "In questo progetto parte di quel tempo è già registrata."
+            }
+        }
+        return nil
+    }
+}
+
+struct DayGap: Identifiable, Equatable {
+    let day: Date
+    let start: Int
+    let end: Int
+    var id: String { "\(day.timeIntervalSinceReferenceDate)/\(start)/\(end)" }
+    var rangeText: String { "\(TimeSegment.display(start))–\(TimeSegment.display(end))" }
+
+    func hasElapsed(at now: Date) -> Bool {
+        end <= NoteDay.minute(now, on: day)
+    }
+}
+
+private extension Project {
+    mutating func record(_ gap: DayGap) {
+        let token = "\(TimeSegment.clock(gap.start))-\(TimeSegment.clock(gap.end))"
+        // Inserisce il token senza riscrivere gli orari manuali, i separatori o le note.
+        // Non spostare mai la posizione di un timer: fa parte del suo ID nella Live Activity.
+        let matches = noteRows.indices.filter { noteRows[$0].date == gap.day }
+        if matches.count == 1, let i = matches.first {
+            let row = noteRows[i]
+            let tokens = row.orari.split(whereSeparator: \.isWhitespace)
+            let segments = row.segments
+            if segments.count == tokens.count, segments.allSatisfy({ $0.end != nil }) {
+                if let next = segments.first(where: { $0.start >= gap.end }) {
+                    noteRows[i].orari.insert(contentsOf: token + " ", at: tokens[next.position].startIndex)
+                } else {
+                    let separator = row.orari.isEmpty || row.orari.last?.isWhitespace == true ? "" : " "
+                    noteRows[i].orari += separator + token
+                }
+                return
+            }
+        }
+        // Più righe: non associare il recupero a un appunto arbitrario. Non
+        // inserire dopo un timer aperto: il tocco breve cerca l'ultima riga.
+        let row = NoteRow(giorno: NoteDay.string(gap.day), orari: token)
+        let index = matches.first { i in
+            let segments = noteRows[i].segments
+            return segments.isEmpty || segments.contains { $0.end == nil || $0.start >= gap.end }
+        } ?? matches.last.map { $0 + 1 }
+            ?? noteRows.firstIndex { ($0.date ?? .distantPast) > gap.day } ?? noteRows.endIndex
+        noteRows.insert(row, at: index)
+    }
+}
+
 struct DayReport {
     struct Entry: Identifiable {
         let interval: WorkInterval
         var gapBefore: Int = 0
         var overlaps = false
         var id: String { interval.id }
+        var gap: DayGap? {
+            guard gapBefore > 0 else { return nil }
+            let end = interval.segment.start
+            return DayGap(day: interval.day, start: end - gapBefore, end: end)
+        }
     }
 
     private(set) var entries: [Entry] = []
@@ -496,14 +587,16 @@ struct HoursIndex {
     private var open: [WorkInterval] = []
     private(set) var issues: [Issue] = []
 
-    init(projects: [Project]) {
+    init(projects: [Project], onlyDay: Date? = nil) {
         for project in projects {
             for (index, row) in project.noteRows.enumerated() where !row.isEmpty {
                 switch NoteDay.parse(row.giorno) {
                 case .failure(let reason):
+                    if onlyDay != nil { continue }
                     issues.append(Issue(projectID: project.id, rowID: row.id, projectName: project.name,
                                         rowNumber: index + 1, rawDate: row.giorno, reason: reason))
                 case .success(let day):
+                    if let onlyDay, day != onlyDay { continue }
                     for segment in row.segments {
                         let item = WorkInterval(project: project, row: row, day: day, segment: segment)
                         intervals[day, default: []].append(item)
@@ -518,6 +611,10 @@ struct HoursIndex {
 
     func report(for date: Date, now: Date) -> DayReport {
         DayReport(intervals[NoteDay.calendar.startOfDay(for: date)] ?? [], now: now)
+    }
+
+    func totals(on day: Date) -> [UUID?: Int] {
+        days[day] ?? [:]
     }
 
     func pending(in period: ClosedRange<Date>, now: Date) -> [UUID?: Int] {
@@ -536,6 +633,204 @@ struct HoursIndex {
             for (label, value) in labels { minutes[label] = addingMinutes(minutes[label] ?? 0, value) }
         }
         return minutes
+    }
+}
+
+// MARK: - Statistiche
+
+enum StatFilter: Equatable, Hashable {
+    case all
+    case label(UUID?)
+
+    func includes(_ id: UUID?) -> Bool {
+        self == .all || self == .label(id)
+    }
+}
+
+enum StatScale: String {
+    case days = "Giorni", weeks = "Settimane", months = "Mesi"
+    case calendar = "Calendario"
+
+    func range(containing date: Date) -> ClosedRange<Date> {
+        switch self {
+        case .days: return GoalPeriod.week.dates(containing: date)
+        case .weeks, .calendar: return GoalPeriod.month.dates(containing: date)
+        case .months:
+            let cal = NoteDay.calendar
+            guard let year = cal.dateInterval(of: .year, for: date),
+                  let end = cal.date(byAdding: .day, value: -1, to: year.end) else { return date...date }
+            return year.start...end
+        }
+    }
+}
+
+struct HourStats {
+    struct Bucket: Identifiable {
+        let start: Date
+        var end: Date
+        var totals: [UUID?: Int] = [:]
+        var minutes = 0
+        var id: Date { start }
+    }
+    let range: ClosedRange<Date>
+    var buckets: [Bucket] = []
+    var days = 0
+    var activeDays = 0
+    var minutes = 0
+
+    init(index: HoursIndex, scale: StatScale, date: Date, now: Date, filter: StatFilter) {
+        let cal = NoteDay.calendar
+        range = scale.range(containing: date)
+        var day = range.lowerBound
+        let today = cal.startOfDay(for: now)
+        let allowed = NoteDay.allowedDates
+        // I blocchi settimanali sono tagliati ai limiti del mese. I giorni
+        // futuri restano visibili nel grafico ma non abbassano la media.
+        while day <= range.upperBound {
+            let newBucket = scale == .days || scale == .calendar || (scale == .weeks
+                ? cal.component(.weekday, from: day) == 2 : cal.component(.day, from: day) == 1)
+            if newBucket || buckets.isEmpty { buckets.append(Bucket(start: day, end: day)) }
+            let i = buckets.count - 1
+            buckets[i].end = day
+            if day <= today && allowed.contains(day) {
+                days += 1
+                var daily = 0
+                for (id, value) in index.totals(on: day) where filter.includes(id) && value > 0 {
+                    daily = addingMinutes(daily, value)
+                    buckets[i].totals[id] = addingMinutes(buckets[i].totals[id] ?? 0, value)
+                }
+                if daily > 0 { activeDays += 1 }
+                buckets[i].minutes = addingMinutes(buckets[i].minutes, daily)
+                minutes = addingMinutes(minutes, daily)
+            }
+            guard let next = cal.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
+        }
+    }
+
+    func average(activeOnly: Bool) -> Int {
+        let n = activeOnly ? activeDays : days
+        guard n > 0 else { return 0 }
+        return minutes / n + ((minutes % n) * 2 >= n ? 1 : 0)
+    }
+
+    // Intervalli uniformi: ad esempio 0, 2, 4, 6 h; non arrotondare le singole tacche.
+    var axis: (step: Int, count: Int) {
+        let maximum = buckets.map(\.minutes).max() ?? 0
+        let steps = [15, 30, 60, 120, 180, 240, 300, 360, 480, 600, 720, 900, 1200, 1800, 3600]
+        let step = steps.first { maximum <= $0 * 4 } ?? ((maximum / 14400 + 1) * 3600)
+        return (step, max(1, maximum / step + (maximum % step == 0 ? 0 : 1)))
+    }
+}
+
+// MARK: - Rendiconto
+
+// La spunta fotografa ciò che è stato trascritto, non la nota di testo.
+// Il confronto resta valido se si cambia solo il formato della data o degli orari.
+struct ReportStamp: Codable, Equatable {
+    let day: Int
+    let times: [Int]
+
+    init(day: Date, segments: [TimeSegment]) {
+        let c = NoteDay.calendar.dateComponents([.year, .month, .day], from: day)
+        self.day = (c.year ?? 0) * 10000 + (c.month ?? 0) * 100 + (c.day ?? 0)
+        times = segments.flatMap { [$0.start, $0.end ?? $0.start] }
+    }
+}
+
+struct ReportRow: Identifiable, Equatable {
+    struct ID: Hashable {
+        let projectID, rowID: UUID
+    }
+    enum Status { case pending, reported, review, open, incomplete }
+    let id: ID
+    let name: String
+    let labelID: UUID?
+    let archived: Bool
+    let day: Date
+    let row: NoteRow
+    let minutes: Int
+    let status: Status
+    var reported: Bool { status == .reported }
+    var selectable: Bool { status != .open && status != .incomplete }
+
+    init?(project: Project, row: NoteRow, archived: Bool) {
+        let tokens = row.orari.split(whereSeparator: \.isWhitespace)
+        guard !tokens.isEmpty, let day = row.date else { return nil }
+        let segments = row.segments
+        self.id = ID(projectID: project.id, rowID: row.id)
+        self.name = project.name
+        self.labelID = project.labelID
+        self.archived = archived
+        self.day = day
+        self.row = row
+        minutes = segments.reduce(0) { addingMinutes($0, $1.duration) }
+        if segments.contains(where: { $0.end == nil }) {
+            status = .open
+        } else if tokens.count != segments.count || minutes == 0 || segments.contains(where: { ($0.end ?? 0) < $0.start }) {
+            status = .incomplete
+        } else if let stamp = row.reported {
+            status = stamp == ReportStamp(day: day, segments: segments) ? .reported : .review
+        } else {
+            status = .pending
+        }
+    }
+
+    static func collect(current: [Project], past: [Project]) -> [ReportRow] {
+        var result: [ReportRow] = []
+        for (archived, projects) in [(false, current), (true, past)] {
+            for project in projects {
+                for row in project.noteRows {
+                    if let item = ReportRow(project: project, row: row, archived: archived) {
+                        result.append(item)
+                    }
+                }
+            }
+        }
+        return result.sorted { $0.day > $1.day }
+    }
+
+    // Tornando dal registro esterno iOS aggiorna il registro dei timer.
+    // Conserva la selezione in corso soltanto per righe rimaste identiche.
+    static func retainedSelection(_ selected: Set<ID>, before: [ReportRow], after: [ReportRow]) -> Set<ID> {
+        guard !selected.isEmpty else { return [] }
+        let originals = Dictionary(uniqueKeysWithValues: before.compactMap { selected.contains($0.id) ? ($0.id, $0) : nil })
+        return Set(after.compactMap { originals[$0.id] == $0 ? $0.id : nil })
+    }
+}
+
+struct ReportSummary {
+    enum Filter: String, CaseIterable {
+        case pending = "Da riportare", all = "Tutte", reported = "Riportate"
+    }
+    var rows: [ReportRow] = []
+    var pending = 0
+    var reported = 0
+    var open = 0
+    var incomplete = 0
+
+    var excludedText: String? {
+        guard open + incomplete > 0 else { return nil }
+        let active = open == 1 ? "1 riga aperta" : "\(open) righe aperte"
+        let issues = incomplete == 1 ? "1 riga da controllare" : "\(incomplete) righe da controllare"
+        let items = [open > 0 ? active : nil, incomplete > 0 ? issues : nil].compactMap { $0 }
+        return "Fuori dai totali: " + items.joined(separator: ", ") + "."
+    }
+
+    init(_ records: [ReportRow], from: Date, to: Date, projects: Set<UUID>?, filter: Filter) {
+        let cal = NoteDay.calendar
+        let range = cal.startOfDay(for: min(from, to))...cal.startOfDay(for: max(from, to))
+        for item in records where range.contains(item.day) && (projects?.contains(item.id.projectID) ?? true) {
+            switch item.status {
+            case .reported: reported = addingMinutes(reported, item.minutes)
+            case .pending, .review: pending = addingMinutes(pending, item.minutes)
+            case .open: open += 1
+            case .incomplete: incomplete += 1
+            }
+            if filter == .all || (item.selectable && item.reported == (filter == .reported)) {
+                rows.append(item)
+            }
+        }
     }
 }
 
@@ -559,6 +854,8 @@ struct ProjectPreferences: Codable, Equatable {
     var cycleIncludesCollapsedLabels = true
     // Campo assente nell'indice 4.6 e nei relativi backup.
     var lockScreenTimers: Bool?
+    // nil include anche i nuovi progetti senza doverli selezionare ogni volta.
+    var reportProjectIDs: Set<UUID>?
     var showsLiveTimers: Bool { lockScreenTimers ?? true }
 
     init() {}
@@ -601,7 +898,7 @@ struct ProjectLibrary: Codable, Equatable {
         case pastMonthsVisible, selectedBackupYears, visibleBackupLabelIDs, visibleCurrentLabelIDs
         case hiddenBackupLabelIDs, hiddenCurrentLabelIDs
         case collapsedCurrentLabelIDs, collapsedBackupLabelIDs, cycleIncludesCollapsedLabels
-        case lockScreenTimers
+        case lockScreenTimers, reportProjectIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -624,6 +921,7 @@ struct ProjectLibrary: Codable, Equatable {
         preferences.collapsedBackupLabelIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .collapsedBackupLabelIDs) ?? []
         preferences.cycleIncludesCollapsedLabels = try c.decodeIfPresent(Bool.self, forKey: .cycleIncludesCollapsedLabels) ?? true
         preferences.lockScreenTimers = try c.decodeIfPresent(Bool.self, forKey: .lockScreenTimers)
+        preferences.reportProjectIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .reportProjectIDs)
         try prepareForImport()
     }
 
@@ -670,6 +968,10 @@ struct ProjectLibrary: Codable, Equatable {
     }
 
     mutating func cleanPreferences() {
+        if var ids = preferences.reportProjectIDs {
+            ids.formIntersection((projects + backupProjects).map(\.id))
+            preferences.reportProjectIDs = ids.isEmpty ? nil : ids
+        }
         let ids = Set(labels.map(\.id))
         preferences.hiddenCurrentLabelIDs.formIntersection(ids)
         preferences.hiddenBackupLabelIDs.formIntersection(ids)
@@ -1101,6 +1403,26 @@ final class ProjectManager: ObservableObject {
         }
     }
 
+    @discardableResult
+    func setReported(_ selected: [ReportRow], reported: Bool) -> Bool {
+        guard !selected.isEmpty else { return false }
+        return commit { data in
+            let stale = StoreError("Le righe sono cambiate. Ricontrolla la selezione nel rendiconto.")
+            let groups = Dictionary(grouping: selected) { $0.id.projectID }
+            for (projectID, items) in groups {
+                try data.update(projectID) { project in
+                    let indices = Dictionary(uniqueKeysWithValues: project.noteRows.indices.map { (project.noteRows[$0].id, $0) })
+                    for item in items {
+                        guard project.name == item.name, project.labelID == item.labelID,
+                              item.selectable, item.reported != reported,
+                              let i = indices[item.id.rowID], project.noteRows[i] == item.row else { throw stale }
+                        project.noteRows[i].reported = reported ? ReportStamp(day: item.day, segments: item.row.segments) : nil
+                    }
+                }
+            }
+        }
+    }
+
     func saveRows(_ rows: [NoteRow], for original: Project) -> Bool {
         commit { data in
             try data.update(original.id) { item in
@@ -1137,6 +1459,52 @@ final class ProjectManager: ObservableObject {
 
     func isProjectRunning(_ project: Project, now: Date = Date()) -> Bool {
         timerCandidates.contains { $0.projectID == project.id && $0.isActive(at: now) }
+    }
+
+    func delayedPunch(now: Date = Date()) -> DelayedPunch? {
+        guard let project = currentProject, !isBackup else { return nil }
+        let day = NoteDay.calendar.startOfDay(for: now)
+        let rows = project.noteRows.filter { $0.date == day }
+        let today = timerCandidates.filter { $0.projectID == project.id && $0.day == day }
+        let timer = today.first { $0.isActive(at: now) }
+        if timer == nil, !today.isEmpty || rows.last?.orari.hasSuffix("-") == true {
+            operationError = "L'avvio di oggi non è valido o è nel futuro. Controlla la nota."
+            return nil
+        }
+        let closed = rows.flatMap(\.segments).filter { $0.end != nil }
+        return DelayedPunch(project: project, day: day, timer: timer, closed: closed)
+    }
+
+    func delayedProblem(_ request: DelayedPunch, at time: Date, now: Date) -> String? {
+        guard currentProject == request.project, !isBackup else {
+            return "Il progetto o il cronometro è cambiato. Riapri «Pigia il tempo»."
+        }
+        return request.problem(at: time, now: now)
+    }
+
+    @discardableResult
+    func applyDelayed(_ request: DelayedPunch, at time: Date, now: Date = Date()) -> Bool {
+        if let message = delayedProblem(request, at: time, now: now) {
+            operationError = message
+            return false
+        }
+        if let timer = request.timer {
+            return stopTimer(timer.id, now: time)
+        }
+        return tapTimer(now: time)
+    }
+
+    @discardableResult
+    func fillGap(_ gap: DayGap, in projectID: UUID, now: Date = Date()) -> Bool {
+        commit { data in
+            // Un editor o una Live Activity può aver coperto parte del buco nel frattempo.
+            let index = HoursIndex(projects: data.projects + data.backupProjects, onlyDay: gap.day)
+            guard gap.hasElapsed(at: now),
+                  index.report(for: gap.day, now: now).entries.contains(where: { $0.gap == gap }) else {
+                throw StoreError("Questo intervallo non è più disponibile. Controlla la giornata.")
+            }
+            try data.update(projectID) { $0.record(gap) }
+        }
     }
 
     @discardableResult
@@ -1194,6 +1562,9 @@ final class ProjectManager: ObservableObject {
                 let archive = Project(name: name, noteRows: archived[month] ?? [], labelID: current.labelID,
                                       archiveYear: cal.component(.year, from: month))
                 data.backupProjects.append(archive)
+                if data.preferences.reportProjectIDs?.contains(current.id) == true {
+                    data.preferences.reportProjectIDs?.insert(archive.id)
+                }
             }
             if let i = current.noteRows.lastIndex(where: { $0.date == today }) {
                 if current.noteRows[i].orari.hasSuffix("-") {
@@ -2554,6 +2925,7 @@ struct ComeFunzionaSheetView: View {
                         • Lo spostamento di una riga tra due progetti è immediato. ‘Annulla’ scarta solo le altre modifiche non salvate.
                         • Se necessario aggiungi nuove righe con ‘+’.
                         • Cambiando la data, le righe si riordinano secondo la sequenza cronologica.
+                        • Hai dimenticato di pigiare? Tieni premuto «Pigia il tempo», scegli 5, 15 o 30 minuti fa oppure un orario preciso di oggi. Controlla se stai avviando o fermando e conferma con il pulsante giallo. Con un tocco breve registri subito l'ora attuale.
                         • Il pulsante nero lavora sempre su oggi. Dopo mezzanotte usa «Ferma» nei cronometri attivi per chiudere l'intervallo precedente, oppure correggilo a mano. Per esempio, un turno iniziato alle 23:00 e terminato all'1:29 diventa 23:00-25:29, tutto sul giorno di partenza.
                         """)
                             .font(.body)
@@ -2614,7 +2986,10 @@ struct ComeFunzionaSheetView: View {
                         • Il cronometro numerato tra Gestione Progetti e il pulsante giallo elenca tutte le attività aperte, anche nascoste o archiviate. Tocca una voce per leggere o modificare la nota. «Ferma» chiude solo quell'intervallo. Dopo 24 ore devi confermare la durata oppure correggere la nota.
                         • Nelle Impostazioni puoi disattivare la visualizzazione sulla schermata di blocco e sulla Dynamic Island. Mostra il timer più recente e il numero degli altri. Tocca la scheda per aprire l'elenco o «Ferma» per chiudere il timer visibile. Il limite di 8 ore di iOS riguarda solo la visualizzazione.
                         • Nell'orologio, «Giornata» ordina gli intervalli e segnala pause non registrate e sovrapposizioni. Le ore registrate sommano gli intervalli chiusi; il tempo coperto conta una sola volta le ore in comune. Tocca un intervallo per aprire la relativa riga.
+                        • Per recuperare una pausa già trascorsa, tocca «Non registrato». Scegli un progetto corrente o passato, anche nascosto, e conferma. L'intervallo viene inserito nella nota senza spostare la Home né interrompere i cronometri.
                         • In «Obiettivi» tocca un'etichetta per impostare ore e minuti a settimana (lunedì–domenica) e al mese. Le barre contano solo le ore confermate; i minuti in corso sono indicati a parte. Anche per i periodi passati il confronto è con l'obiettivo attuale.
+                        • In «Statistiche», «Andamento» raggruppa le ore per giorni, settimane o mesi. La media usa i giorni con attività oppure tutti i giorni trascorsi, oggi incluso. In «Calendario» il blu più intenso indica più ore. Tocca una data per passare alla Giornata corrispondente.
+                        • In «Conteggio» apri «Rendiconto» con la spunta in alto. Scegli i progetti da seguire e seleziona le righe già trascritte altrove. Conferma con il pulsante giallo. La spunta vale per la riga intera e puoi toglierla in «Riportate». Una correzione di data o orari rende la riga «Da rivedere». Le righe aperte o da correggere non si possono spuntare.
                         """)
                         .font(.body)
                         .lineSpacing(4)
@@ -2850,9 +3225,25 @@ struct EtichetteMostrateSheet: View {
 // MARK: - Nota da un intervallo
 
 private struct IntervalNote: Identifiable {
-    let item: WorkInterval
-    var edit = false
-    var id: String { item.id }
+    let projectID: UUID
+    let rowID: UUID
+    let day: Date
+    let edit: Bool
+    var id: String { "\(projectID)/\(rowID)" }
+
+    init(item: WorkInterval, edit: Bool = false) {
+        projectID = item.projectID
+        rowID = item.rowID
+        day = item.day
+        self.edit = edit
+    }
+
+    init(record: ReportRow) {
+        projectID = record.id.projectID
+        rowID = record.id.rowID
+        day = record.day
+        edit = false
+    }
 }
 
 private struct IntervalNoteSheet: View {
@@ -2862,7 +3253,7 @@ private struct IntervalNoteSheet: View {
     @State private var editing: Project?
 
     private var project: Project? {
-        (manager.projects + manager.backupProjects).first { $0.id == route.item.projectID }
+        (manager.projects + manager.backupProjects).first { $0.id == route.projectID }
     }
 
     var body: some View {
@@ -2870,7 +3261,7 @@ private struct IntervalNoteSheet: View {
             Group {
                 if let original = editing ?? project {
                     NoteView(project: original, projectManager: manager, compact: false,
-                             editingProject: $editing, focusRowID: route.item.rowID,
+                             editingProject: $editing, focusRowID: route.rowID,
                              startEditing: route.edit)
                         .padding(8)
                         .background(Color(hex: "#54c0ff").ignoresSafeArea())
@@ -2879,7 +3270,7 @@ private struct IntervalNoteSheet: View {
                     ContentUnavailableView("Nota non disponibile", systemImage: "doc")
                 }
             }
-            .navigationTitle(NoteDay.string(route.item.day, format: "d MMMM yyyy"))
+            .navigationTitle(NoteDay.string(route.day, format: "d MMMM yyyy"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if editing == nil {
@@ -3026,12 +3417,125 @@ private struct TimersSheet: View {
 
 // MARK: - Giornata
 
+private struct FillGapSheet: View {
+    @ObservedObject var manager: ProjectManager
+    let gap: DayGap
+    @Environment(\.dismiss) private var dismiss
+    @State private var past = false
+    @State private var query = ""
+    @State private var selectedID: UUID?
+    @FocusState private var searching: Bool
+
+    private func projectRow(_ project: Project, label: ProjectLabel?, duplicate: Bool) -> some View {
+        let selected = selectedID == project.id
+        return Button {
+            selectedID = project.id
+            searching = false
+        } label: {
+            HStack(spacing: 12) {
+                LabelDot(label: label)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(project.name).font(.headline)
+                    Text(label?.title ?? "Senza etichetta").font(.subheadline).foregroundStyle(.secondary)
+                    if duplicate {
+                        Text("\(project.noteRows.last?.giorno ?? "Nessuna data") · \(project.totalProjectTimeString)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3).foregroundStyle(selected ? .blue : Color.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let labels = Dictionary(uniqueKeysWithValues: manager.labels.map { ($0.id, $0) })
+        let list = manager.grouped(backup: past, includeHidden: true).filter { project in
+            term.isEmpty || project.name.localizedCaseInsensitiveContains(term)
+                || (project.labelID.flatMap { labels[$0]?.title } ?? "Senza etichetta").localizedCaseInsensitiveContains(term)
+        }
+        let names = Dictionary(grouping: list, by: \.name)
+        let selected = list.first { $0.id == selectedID }
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(NoteDay.string(gap.day, format: "EEEE d MMMM yyyy"))
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        Text(gap.rangeText).font(.title2.bold().monospacedDigit())
+                    }
+                    Spacer()
+                    Text(minutesString(gap.end - gap.start)).font(.headline.monospacedDigit())
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .foregroundStyle(.yellow).background(.black, in: Capsule())
+                }
+                .padding(.horizontal).padding(.top, 6)
+                Picker("Mensilità", selection: $past) {
+                    Text("Correnti").tag(false)
+                    Text("Passate").tag(true)
+                }
+                .pickerStyle(.segmented).padding(.horizontal)
+                .onChange(of: past) { selectedID = nil }
+                TextField("Cerca progetto o etichetta", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled().focused($searching).submitLabel(.done)
+                    .onChange(of: query) { selectedID = nil }
+                    .onSubmit { searching = false }
+                    .padding(.horizontal)
+                List(list) { project in
+                    projectRow(project, label: project.labelID.flatMap { labels[$0] },
+                               duplicate: (names[project.name]?.count ?? 0) > 1)
+                }
+                .listStyle(.insetGrouped)
+                .contentMargins(.top, 12, for: .scrollContent)
+                .scrollDismissesKeyboard(.immediately)
+                .overlay {
+                    if list.isEmpty {
+                        ContentUnavailableView("Nessun progetto", systemImage: "magnifyingglass",
+                                               description: Text("Prova un altro nome o cambia mensilità."))
+                    }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if let selected {
+                        Button {
+                            if manager.fillGap(gap, in: selected.id) { dismiss() }
+                        } label: {
+                            Text("Assegna a \(selected.name)").font(.headline).multilineTextAlignment(.center)
+                                .lineLimit(2).padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: 52)
+                                .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+                        }
+                        .padding(.horizontal).padding(.bottom, 12)
+                    }
+                }
+            }
+            .navigationTitle("Assegna intervallo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItemGroup(placement: .keyboard) {
+                    if searching { Spacer(); Button("Fine") { searching = false } }
+                }
+            }
+            .storageErrors(manager)
+        }
+    }
+}
+
 private struct DayView: View {
     let index: HoursIndex
     let labels: [ProjectLabel]
     let now: Date
     @Binding var selected: Date?
     @Binding var note: IntervalNote?
+    @Binding var gapToFill: DayGap?
 
     private var day: Date { NoteDay.calendar.startOfDay(for: selected ?? now) }
 
@@ -3094,18 +3598,27 @@ private struct DayView: View {
                     LazyVStack(spacing: 8) {
                         ForEach(report.entries) { entry in
                             let item = entry.interval
-                            if entry.gapBefore > 0 {
-                                let start = item.segment.start - entry.gapBefore
-                                HStack(spacing: 6) {
-                                    Text("\(TimeSegment.display(start))–\(TimeSegment.display(item.segment.start))")
-                                    Spacer(minLength: 0)
-                                    Text("Non registrato")
-                                    Spacer(minLength: 0)
-                                    Text(minutesString(entry.gapBefore))
+                            if let gap = entry.gap {
+                                let available = gap.hasElapsed(at: now)
+                                Button { gapToFill = gap } label: {
+                                    HStack(spacing: 6) {
+                                        Text(gap.rangeText)
+                                        Spacer(minLength: 0)
+                                        Text("Non registrato")
+                                        Spacer(minLength: 0)
+                                        Text(minutesString(entry.gapBefore))
+                                        if available {
+                                            Image(systemName: "plus.circle.fill").font(.body)
+                                        }
+                                    }
+                                    .font(.caption.monospacedDigit())
+                                    .padding(.horizontal, 10).frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                    .background(.blue.opacity(available ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 12))
                                 }
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                .padding(.horizontal, 12).padding(.vertical, 4)
-                                .accessibilityElement(children: .combine)
+                                .disabled(!available)
+                                .accessibilityLabel("Non registrato, \(gap.rangeText), \(minutesString(entry.gapBefore))")
+                                .accessibilityHint(available ? "Assegna l'intervallo a un progetto" : "Intervallo futuro")
                             }
                             Button { note = IntervalNote(item: item) } label: {
                                 DayRow(item: item, label: labels.first { $0.id == item.labelID },
@@ -3393,9 +3906,663 @@ private struct GoalRow: View {
 }
 
 // MARK: - Conteggio Ore
+// MARK: - Andamento e calendario
+
+private extension View {
+    func hoursCard() -> some View {
+        padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct StatsSelection {
+    var calendar = false
+    var graph: StatScale = .days
+    var scale: StatScale { calendar ? .calendar : graph }
+    var cursor: Date?
+    var filter = StatFilter.all
+    var activeOnly = true
+}
+
+private struct StatisticsView: View {
+    let index: HoursIndex
+    let labels: [ProjectLabel]
+    let now: Date
+    @Binding var selection: StatsSelection
+    let openDay: (Date) -> Void
+
+    private var scale: StatScale { selection.scale }
+    private var cursor: Date { NoteDay.calendar.startOfDay(for: selection.cursor ?? now) }
+    private var filterName: String {
+        switch selection.filter {
+        case .all: return "Tutte"
+        case .label(let id): return labels.first { $0.id == id }?.title ?? "Senza etichetta"
+        }
+    }
+
+    private func title(_ range: ClosedRange<Date>) -> String {
+        switch scale {
+        case .months: return NoteDay.string(range.lowerBound, format: "yyyy")
+        case .weeks, .calendar: return NoteDay.string(range.lowerBound, format: "LLLL yyyy")
+        case .days:
+            let start = NoteDay.string(range.lowerBound, format: "d MMM")
+            return start + " – " + NoteDay.string(range.upperBound, format: "d MMM yyyy")
+        }
+    }
+
+    private func arrow(_ step: Int, _ range: ClosedRange<Date>) -> some View {
+        let cal = NoteDay.calendar
+        let date = cal.date(byAdding: .day, value: step, to: step < 0 ? range.lowerBound : range.upperBound)
+        let next = date ?? cursor
+        return Button {
+            selection.cursor = scale.range(containing: now).contains(next) ? nil : next
+        } label: {
+            Image(systemName: step < 0 ? "chevron.left" : "chevron.right")
+                .font(.headline).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(step < 0 ? "Periodo precedente" : "Periodo successivo")
+        .disabled(!NoteDay.allowedDates.contains(next) || next > now)
+    }
+
+    private var labelFilter: some View {
+        Menu {
+            Picker("Etichetta", selection: $selection.filter) {
+                Text("Tutte").tag(StatFilter.all)
+                ForEach(labels) { label in
+                    Text(label.title).tag(StatFilter.label(label.id))
+                }
+                Text("Senza etichetta").tag(StatFilter.label(nil))
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "line.3.horizontal.decrease")
+                Text(filterName).lineLimit(1)
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 40)
+        }
+        .accessibilityLabel("Filtra etichetta")
+        .accessibilityValue(filterName)
+    }
+
+    private func header(_ stats: HourStats) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Ore registrate").font(.subheadline).foregroundStyle(.secondary)
+                Text(minutesString(stats.minutes))
+                    .font(.system(.title, design: .rounded, weight: .bold)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.65)
+            }.layoutPriority(1)
+            Spacer(minLength: 4)
+            labelFilter
+        }
+    }
+
+    private func average(_ stats: HourStats) -> some View {
+        let count = selection.activeOnly ? stats.activeDays : stats.days
+        return VStack(spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Media giornaliera").font(.headline)
+                Spacer(minLength: 4)
+                Text(minutesString(stats.average(activeOnly: selection.activeOnly)))
+                    .font(.system(.title2, design: .rounded, weight: .bold)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.66)
+            }
+            Picker("Giorni per la media", selection: $selection.activeOnly) {
+                Text("Con attività (\(stats.activeDays))").tag(true)
+                Text("Tutti (\(stats.days))").tag(false)
+            }
+            .pickerStyle(.segmented)
+            if count == 0 {
+                Text("Nessuna attività conclusa nel periodo.").font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .hoursCard()
+    }
+
+    private func bucketName(_ bucket: HourStats.Bucket, short: Bool) -> String {
+        if scale == .weeks {
+            let from = NoteDay.string(bucket.start, format: "d")
+            let to = NoteDay.string(bucket.end, format: "d")
+            let span = from == to ? from : "\(from)–\(to)"
+            return short ? span : span + " " + NoteDay.string(bucket.start, format: "MMMM")
+        }
+        if scale == .months { return NoteDay.string(bucket.start, format: short ? "MMM" : "MMMM yyyy") }
+        return NoteDay.string(bucket.start, format: short ? "EEE" : "EEEE d MMMM")
+    }
+
+    private func bars(_ stats: HourStats) -> some View {
+        let (step, slices) = stats.axis
+        let ceiling = Double(step) * Double(slices)
+        let height: CGFloat = 148
+        return HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .trailing, spacing: 0) {
+                ForEach((0...slices).reversed(), id: \.self) { i in
+                    let value = step >= 60 ? (step / 60) * i : step * i
+                    Text("\(value)" + (step >= 60 ? "h" : "m")).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.6)
+                    if i != 0 { Spacer(minLength: 0) }
+                }
+            }
+            .frame(maxWidth: 30, alignment: .trailing)
+            .frame(height: height + 12).offset(y: -6)
+            HStack(alignment: .bottom, spacing: scale == .months ? 3 : 6) {
+                ForEach(stats.buckets) { bucket in
+                    let selected = (bucket.start...bucket.end).contains(cursor)
+                    let future = bucket.start > now || bucket.end < NoteDay.allowedDates.lowerBound
+                    Button {
+                        selection.cursor = bucket.start
+                    } label: {
+                        VStack(spacing: 7) {
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(selected ? Color.yellow : Color.blue)
+                                .frame(height: max(2, height * CGFloat(Double(bucket.minutes) / ceiling)))
+                                .opacity(bucket.minutes == 0 && !selected ? 0.18 : 1)
+                                .frame(maxHeight: height, alignment: .bottom)
+                            Text(bucketName(bucket, short: true))
+                                .font(.caption2).fontWeight(selected ? .heavy : .medium)
+                                .foregroundStyle(Color.primary).lineLimit(1).minimumScaleFactor(0.5)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(future).opacity(future ? 0.35 : 1)
+                    .accessibilityLabel(bucketName(bucket, short: false))
+                    .accessibilityValue(minutesString(bucket.minutes))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .background(alignment: .top) {
+                VStack(spacing: 0) {
+                    ForEach(0...slices, id: \.self) { i in
+                        Rectangle().fill(Color.gray.opacity(0.18)).frame(height: 1)
+                        if i != slices { Spacer(minLength: 0) }
+                    }
+                }
+                .frame(height: height)
+            }
+        }
+        .padding(.top, 6)
+    }
+
+    private let shades = ["#EDF1F6", "#BFE5FE", "#7DC8FA", "#207FCB", "#0758AB"].map { Color(hex: $0) }
+
+    private func cell(_ bucket: HourStats.Bucket) -> some View {
+        let value = bucket.minutes
+        let strength = value == 0 ? 0 : min(4, 1 + value / 120)
+        let active = bucket.start == cursor
+        let future = bucket.start > now
+        return Button {
+            selection.cursor = bucket.start
+        } label: {
+            Text(NoteDay.string(bucket.start, format: "d"))
+                .font(.system(.subheadline, design: .rounded, weight: active ? .heavy : .semibold))
+                .foregroundStyle(future ? Color.secondary : strength > 2 ? .white : Color(hex: "#142235"))
+                .frame(maxWidth: .infinity, minHeight: 39)
+                .background(future ? .clear : shades[strength], in: RoundedRectangle(cornerRadius: 9))
+                .overlay {
+                    if active { RoundedRectangle(cornerRadius: 9).strokeBorder(.yellow, lineWidth: 3) }
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(future).opacity(future ? 0.45 : 1)
+        .accessibilityLabel(bucketName(bucket, short: false))
+        .accessibilityValue(minutesString(value))
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func calendar(_ stats: HourStats) -> some View {
+        let blanks = (NoteDay.calendar.component(.weekday, from: stats.range.lowerBound) + 5) % 7
+        return VStack(spacing: 12) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 7), spacing: 5) {
+                ForEach(["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"], id: \.self) {
+                    Text($0).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                ForEach(0..<blanks, id: \.self) { _ in Color.clear.frame(height: 1) }
+                ForEach(stats.buckets) { item in cell(item) }
+            }
+            HStack(spacing: 6) {
+                Text("0h")
+                ForEach(shades.indices, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 4).fill(shades[i]).frame(width: 21, height: 13)
+                }
+                Text("6h e oltre")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func detail(_ bucket: HourStats.Bucket) -> some View {
+        let daily = scale == .days || scale == .calendar
+        let ids = (labels.map { Optional($0.id) } + [nil]).filter { bucket.totals[$0] != nil }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(bucketName(bucket, short: false)).font(.headline)
+                Spacer(minLength: 4)
+                Text(minutesString(bucket.minutes)).bold().monospacedDigit()
+            }
+            if selection.filter == .all {
+                ForEach(ids, id: \.self) { id in
+                    let label = labels.first { $0.id == id }
+                    HStack {
+                        LabelDot(label: label)
+                        Text(label?.title ?? "Senza etichetta")
+                        Spacer(minLength: 4)
+                        Text(minutesString(bucket.totals[id] ?? 0)).monospacedDigit()
+                    }.font(.subheadline)
+                }
+            }
+            Button {
+                if daily {
+                    openDay(bucket.start)
+                } else {
+                    selection.cursor = max(NoteDay.allowedDates.lowerBound, bucket.start)
+                    selection.graph = scale == .weeks ? .days : .weeks
+                }
+            } label: {
+                HStack {
+                    Text(daily ? "Apri in Giornata" : scale == .weeks ? "Mostra i giorni" : "Mostra le settimane")
+                    Spacer()
+                    Image(systemName: "arrow.right")
+                }.font(.subheadline.bold()).frame(minHeight: 34).contentShape(Rectangle())
+            }
+        }
+        .hoursCard()
+    }
+
+    var body: some View {
+        let stats = HourStats(index: index, scale: scale, date: cursor, now: now, filter: selection.filter)
+        VStack(spacing: 0) {
+            Picker("Vista statistiche", selection: $selection.calendar) {
+                Text("Andamento").tag(false)
+                Text("Calendario").tag(true)
+            }
+            .pickerStyle(.segmented).padding(.horizontal)
+            HStack(spacing: 0) {
+                arrow(-1, stats.range)
+                Text(title(stats.range)).font(.headline).frame(maxWidth: .infinity)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                if cursor != NoteDay.calendar.startOfDay(for: now) {
+                    Button("Oggi") { selection.cursor = nil }.font(.subheadline.bold()).frame(minHeight: 44)
+                }
+                arrow(1, stats.range)
+            }.padding(.horizontal, 8)
+            Divider()
+            ScrollView {
+                VStack(spacing: 12) {
+                    VStack(spacing: 14) {
+                        header(stats)
+                        if selection.calendar {
+                            calendar(stats)
+                        } else {
+                            Picker("Raggruppa per", selection: $selection.graph) {
+                                ForEach([StatScale.days, .weeks, .months], id: \.self) { Text($0.rawValue).tag($0) }
+                            }
+                            .pickerStyle(.segmented)
+                            bars(stats)
+                        }
+                    }
+                    .hoursCard()
+                    if !selection.calendar { average(stats) }
+                    if let bucket = stats.buckets.first(where: { ($0.start...$0.end).contains(cursor) }) {
+                        detail(bucket)
+                    }
+                    Text("Solo intervalli conclusi fino a oggi. Le sovrapposizioni si sommano.")
+                        .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+        }
+    }
+}
+
+// MARK: - Righe riportate
+
+private struct ReportProjectsSheet: View {
+    @ObservedObject var manager: ProjectManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var ids: Set<UUID>
+    @State private var query = ""
+
+    init(manager: ProjectManager) {
+        self.manager = manager
+        _ids = State(initialValue: manager.preferences.reportProjectIDs ??
+                     Set((manager.projects + manager.backupProjects).map(\.id)))
+    }
+
+    var body: some View {
+        let all = Set((manager.projects + manager.backupProjects).map(\.id))
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        NavigationStack {
+            List {
+                HStack {
+                    Button("Tutti") { ids = all }.buttonStyle(.borderless)
+                    Spacer()
+                    Text("\(ids.count) di \(all.count)").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Nessuno") { ids.removeAll() }.buttonStyle(.borderless)
+                }
+                ForEach([false, true], id: \.self) { past in
+                    let options = manager.grouped(backup: past, includeHidden: true)
+                    let matches = options.filter { project in
+                        let label = manager.labels.first { $0.id == project.labelID }
+                        return term.isEmpty || project.name.localizedCaseInsensitiveContains(term)
+                            || (label?.title ?? "Senza etichetta").localizedCaseInsensitiveContains(term)
+                    }
+                    if !matches.isEmpty {
+                        Section(past ? "Mensilità passate" : "Progetti correnti") {
+                            ForEach(matches) { project in
+                                let label = manager.labels.first { $0.id == project.labelID }
+                                let selected = ids.contains(project.id)
+                                Button {
+                                    if selected { ids.remove(project.id) } else { ids.insert(project.id) }
+                                } label: {
+                                    HStack {
+                                        LabelDot(label: label)
+                                        VStack(alignment: .leading) {
+                                            Text(project.name)
+                                            Text(label?.title ?? "Senza etichetta")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(selected ? .blue : Color.secondary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, prompt: "Cerca progetto o etichetta")
+            .navigationTitle("Progetti da seguire")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Applica") {
+                        manager.setPreference(\.reportProjectIDs, ids == all ? nil : ids)
+                        if manager.operationError == nil { dismiss() }
+                    }
+                    .disabled(ids.isEmpty)
+                }
+            }
+            .storageErrors(manager)
+        }
+    }
+}
+
+private struct RendicontoSheet: View {
+    @ObservedObject var manager: ProjectManager
+    @Environment(\.dismiss) private var dismiss
+    @State var from: Date
+    @State var to: Date
+    @State private var filter = ReportSummary.Filter.pending
+    @State private var records: [ReportRow]?
+    @State private var revision: UUID?
+    @State private var picks = Set<ReportRow.ID>()
+    @State private var showProjects = false
+    @State private var note: IntervalNote?
+
+    private var projectsTitle: String {
+        guard let ids = manager.preferences.reportProjectIDs else { return "Tutti i progetti" }
+        return ids.count == 1 ? "1 progetto" : "\(ids.count) progetti"
+    }
+
+    private func figure(_ name: String, _ minutes: Int) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(name).font(.subheadline).foregroundStyle(.secondary)
+            Text(minutesString(minutes)).font(.system(.title2, design: .rounded, weight: .bold))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.65)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func totals(_ summary: ReportSummary) -> some View {
+        let total = Double(summary.pending) + Double(summary.reported)
+        return VStack(spacing: 12) {
+            HStack(spacing: 16) {
+                figure("Da riportare", summary.pending)
+                Divider().frame(height: 37)
+                figure("Riportate", summary.reported)
+            }
+            ProgressView(value: total == 0 ? 0 : Double(summary.reported) / total)
+                .tint(.green)
+                .accessibilityLabel("Ore riportate")
+        }
+        .hoursCard()
+    }
+
+    private func row(_ item: ReportRow, canSelect: Bool) -> some View {
+        let picked = picks.contains(item.id)
+        let label = manager.labels.first { $0.id == item.labelID }
+        let status = item.status
+        let date = NoteDay.string(item.day, format: "d MMM yy")
+        return HStack(spacing: 3) {
+            Button {
+                if item.selectable {
+                    if picked { picks.remove(item.id) } else { picks.insert(item.id) }
+                } else {
+                    note = IntervalNote(record: item)
+                }
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: picked ? "checkmark.circle.fill" : symbol(status))
+                        .font(.title2)
+                        .foregroundStyle(picked ? Color.blue : color(status))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.name).font(.headline)
+                        HStack(spacing: 4) {
+                            LabelDot(label: label)
+                            Text((label?.title ?? "Senza etichetta") + " · " + date)
+                            if item.archived { Image(systemName: "archivebox").accessibilityLabel("Archivio") }
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                        Text(item.row.orari).font(.subheadline.monospacedDigit())
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Text(minutesString(item.minutes)).font(.subheadline.bold().monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                        if let text = statusText(status) {
+                            Text(text).font(.caption2.bold()).foregroundStyle(color(status))
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+                .padding(.vertical, 11)
+                .padding(.leading, 12)
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(picked ? .isSelected : [])
+            .disabled(!canSelect)
+            .opacity(canSelect ? 1 : 0.5)
+            .accessibilityHint(item.selectable ? "Seleziona tutta la riga" : "Apri la nota per controllare la riga")
+            Button { note = IntervalNote(record: item) } label: {
+                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                    .frame(width: 32, height: 48).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Apri nota \(item.name) del \(date)")
+        }
+        .frame(maxWidth: .infinity)
+        .background(picked ? Color.blue.opacity(0.07) : .clear)
+    }
+
+    private func symbol(_ status: ReportRow.Status) -> String {
+        switch status {
+        case .reported: return "checkmark.circle.fill"
+        case .review, .incomplete: return "exclamationmark.circle"
+        case .open: return "stopwatch"
+        case .pending: return "circle"
+        }
+    }
+
+    private func color(_ status: ReportRow.Status) -> Color {
+        switch status {
+        case .reported: return .green
+        case .review, .incomplete: return .orange
+        case .open, .pending: return .secondary
+        }
+    }
+
+    private func statusText(_ status: ReportRow.Status) -> String? {
+        switch status {
+        case .review: return "Da rivedere"
+        case .open: return "In corso"
+        case .incomplete: return "Verifica orari"
+        case .reported: return "Riportata"
+        case .pending: return nil
+        }
+    }
+
+    private func selectionBar(_ selected: [ReportRow]) -> some View {
+        let minutes = selected.reduce(0) { addingMinutes($0, $1.minutes) }
+        let undo = selected.first?.reported == true
+        let count = selected.count == 1 ? "1 riga" : "\(selected.count) righe"
+        let action = undo ? "Togli la spunta a \(count)" : "Segna \(count) " + (selected.count == 1 ? "come riportata" : "come riportate")
+        return Button {
+            if manager.setReported(selected, reported: !undo) { picks.removeAll() }
+        } label: {
+            Text(action + " · " + minutesString(minutes))
+                .font(.subheadline.bold()).multilineTextAlignment(.center)
+                .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 52)
+                .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.regularMaterial)
+    }
+
+    private func rows(_ summary: ReportSummary) -> some View {
+        let selected = summary.rows.filter { picks.contains($0.id) }
+        let undo = selected.first?.reported
+        let removing = undo ?? (filter == .reported || (filter == .all && summary.pending == 0))
+        let options = summary.rows.filter { $0.selectable && $0.reported == removing }
+        return ScrollView {
+            VStack(spacing: 14) {
+                totals(summary)
+                Picker("Stato", selection: $filter) {
+                    ForEach(ReportSummary.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                HStack {
+                    Text(summary.rows.count == 1 ? "1 riga" : "\(summary.rows.count) righe").font(.headline)
+                    Spacer()
+                    Button { showProjects = true } label: {
+                        Label(projectsTitle, systemImage: "line.3.horizontal.decrease")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .padding(.horizontal, 4)
+                if summary.rows.isEmpty {
+                    let title = filter == .pending ? "Nessuna riga da riportare" : "Nessuna riga"
+                    Text(title).font(.subheadline).foregroundStyle(.secondary).hoursCard()
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(summary.rows) { item in
+                            row(item, canSelect: !item.selectable || undo == nil || undo == item.reported)
+                            if item.id != summary.rows.last?.id { Divider().padding(.leading, 44) }
+                        }
+                    }
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                }
+                if !options.isEmpty {
+                    let action = removing ? "Seleziona tutte le riportate" : "Seleziona tutte le righe da riportare"
+                    Button(picks.isEmpty ? action : "Deseleziona tutto") {
+                        picks = picks.isEmpty ? Set(options.map(\.id)) : []
+                    }.font(.subheadline)
+                }
+                if let excluded = summary.excludedText {
+                    Button { filter = .all } label: {
+                        Label(excluded, systemImage: "info.circle")
+                            .font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                Text("La spunta vale per tutti gli intervalli della riga. Non invia nulla all'esterno. Se correggi data o orari, la riga torna da rivedere.")
+                    .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(14)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .safeAreaInset(edge: .bottom) {
+            if !selected.isEmpty { selectionBar(selected) }
+        }
+        .disabled(revision != manager.timeRevision)
+    }
+
+    @ViewBuilder private var datePickers: some View {
+        DatePicker("Da", selection: $from, in: NoteDay.allowedDates, displayedComponents: .date)
+        DatePicker("A", selection: $to, in: NoteDay.allowedDates, displayedComponents: .date)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 10) {
+                ViewThatFits(in: .horizontal) {
+                    HStack { datePickers.fixedSize() }
+                    VStack { datePickers }
+                }
+                .environment(\.locale, Locale(identifier: "it_IT"))
+                .environment(\.calendar, NoteDay.calendar)
+                .padding(.horizontal).padding(.top, 5)
+                if let records {
+                    rows(ReportSummary(records, from: from, to: to, projects: manager.preferences.reportProjectIDs, filter: filter))
+                } else {
+                    ProgressView("Caricamento…").frame(maxHeight: .infinity)
+                }
+            }
+            .navigationTitle("Rendiconto")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button("Oggi") { from = Date(); to = from }
+                        Button("Questa settimana") { from = GoalPeriod.week.dates(containing: Date()).lowerBound; to = Date() }
+                        Button("Questo mese") { from = GoalPeriod.month.dates(containing: Date()).lowerBound; to = Date() }
+                        Button("Tutto lo storico") { from = NoteDay.allowedDates.lowerBound; to = Date() }
+                    } label: {
+                        Image(systemName: "calendar")
+                            .frame(width: 38, height: 40).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Periodo rendiconto")
+                }
+            }
+            .storageErrors(manager)
+        }
+        .onChange(of: filter) { picks.removeAll() }
+        .onChange(of: from) { picks.removeAll() }
+        .onChange(of: to) { picks.removeAll() }
+        .onChange(of: manager.preferences.reportProjectIDs) { picks.removeAll() }
+        .task(id: manager.timeRevision) {
+            let current = manager.projects
+            let past = manager.backupProjects
+            let token = manager.timeRevision
+            let fetched = await Task.detached(priority: .userInitiated) { ReportRow.collect(current: current, past: past) }.value
+            if !Task.isCancelled, token == manager.timeRevision {
+                picks = ReportRow.retainedSelection(picks, before: records ?? [], after: fetched)
+                records = fetched
+                revision = token
+            }
+        }
+        .sheet(isPresented: $showProjects) { ReportProjectsSheet(manager: manager) }
+        .fullScreenCover(item: $note) { route in
+            IntervalNoteSheet(manager: manager, route: route)
+        }
+    }
+}
+
 struct HoursCountSheetView: View {
     private enum Page: String, CaseIterable {
-        case totals = "Conteggio", day = "Giornata", goals = "Obiettivi"
+        case totals = "Conteggio", day = "Giornata", goals = "Obiettivi", stats = "Statistiche"
     }
 
     @ObservedObject var manager: ProjectManager
@@ -3406,9 +4573,12 @@ struct HoursCountSheetView: View {
     @State private var selectedDay: Date?
     @State private var goalPeriod: GoalPeriod = .week
     @State private var goalDate: Date?
+    @State private var stats = StatsSelection()
+    @State private var showReport = false
     @State private var showIssues = false
     @State private var index: HoursIndex?
     @State private var note: IntervalNote?
+    @State private var gapToFill: DayGap?
 
     var body: some View {
         NavigationStack {
@@ -3427,12 +4597,19 @@ struct HoursCountSheetView: View {
                     case .day:
                         TimelineView(.everyMinute) { _ in
                             DayView(index: index, labels: manager.labels, now: Date(),
-                                    selected: $selectedDay, note: $note)
+                                    selected: $selectedDay, note: $note, gapToFill: $gapToFill)
                         }
                     case .goals:
                         TimelineView(.everyMinute) { _ in
                             GoalsView(manager: manager, index: index, now: Date(),
                                       period: $goalPeriod, selected: $goalDate)
+                        }
+                    case .stats:
+                        TimelineView(.everyMinute) { _ in
+                            StatisticsView(index: index, labels: manager.labels, now: Date(), selection: $stats) { date in
+                                selectedDay = date
+                                page = .day
+                            }
                         }
                     }
                 } else {
@@ -3445,7 +4622,11 @@ struct HoursCountSheetView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Chiudi") { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if page == .totals {
+                        Button { showReport = true } label: { Image(systemName: "checkmark.circle") }
+                            .accessibilityLabel("Rendiconto")
+                    }
                     if let index, !index.issues.isEmpty {
                         Button(action: { showIssues = true }) {
                             Image(systemName: "exclamationmark.circle.fill")
@@ -3462,6 +4643,12 @@ struct HoursCountSheetView: View {
         }
         .fullScreenCover(item: $note) { route in
             IntervalNoteSheet(manager: manager, route: route)
+        }
+        .sheet(isPresented: $showReport) {
+            RendicontoSheet(manager: manager, from: fromDate, to: toDate)
+        }
+        .sheet(item: $gapToFill) { gap in
+            FillGapSheet(manager: manager, gap: gap)
         }
         .sheet(isPresented: $showIssues) {
             NavigationStack {
@@ -4239,10 +5426,140 @@ struct NonCHoSbattiSheetView: View {
     }
 }
 
+// MARK: - Orario di oggi
+
+private struct DelayedPunchSheet: View {
+    @ObservedObject var manager: ProjectManager
+    let request: DelayedPunch
+    @Environment(\.dismiss) private var dismiss
+    // Solo «Adesso» segue l'orologio. I tasti rapidi fissano l'istante
+    // mostrato, anche se la conferma arriva dopo il cambio del minuto.
+    @State private var picked: Date?
+    private let offsets = [0, 5, 15, 30]
+
+    private func selectedOffset(at now: Date) -> Int? {
+        guard let picked else { return 0 }
+        return offsets.first { minutes in
+            minutes > 0 && NoteDay.calendar.isDate(picked, equalTo: now.addingTimeInterval(-Double(minutes * 60)),
+                                                    toGranularity: .minute)
+        }
+    }
+
+    private func choice(_ minutes: Int, now: Date) -> some View {
+        let time = now.addingTimeInterval(-Double(minutes * 60))
+        let title = minutes == 0 ? "Adesso" : "\(minutes) min fa"
+        let selected = selectedOffset(at: now) == minutes
+        let enabled = request.problem(at: time, now: now) == nil
+        return Button {
+            picked = minutes == 0 ? nil : time
+        } label: {
+            VStack(spacing: 4) {
+                Text(title).font(.subheadline)
+                Text(NoteDay.string(time, format: "HH:mm")).font(.title3.bold().monospacedDigit())
+            }
+            .frame(maxWidth: .infinity, minHeight: 65)
+            .foregroundStyle(selected ? .white : Color.primary)
+            .background(selected ? .black : Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 15))
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 15).strokeBorder(.yellow, lineWidth: 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(!enabled).opacity(enabled ? 1 : 0.4)
+    }
+
+    private func picker(at now: Date) -> some View {
+        let start = request.timer?.startedAt ?? request.day
+        let bounds = start...max(start, now)
+        let binding = Binding(get: { min(max(start, picked ?? now), bounds.upperBound) }, set: { value in
+            let minute = NoteDay.calendar.dateInterval(of: .minute, for: value)?.start ?? value
+            picked = max(start, minute)
+        })
+        return DatePicker("Scegli orario", selection: binding, in: bounds, displayedComponents: .hourAndMinute)
+            .datePickerStyle(.compact)
+            .environment(\.locale, Locale(identifier: "it_IT"))
+            .environment(\.calendar, NoteDay.calendar)
+            .padding(.horizontal, 15).padding(.vertical, 11)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+            .overlay {
+                if selectedOffset(at: now) == nil {
+                    RoundedRectangle(cornerRadius: 15).strokeBorder(.yellow, lineWidth: 2)
+                }
+            }
+    }
+
+    var body: some View {
+        NavigationStack {
+            TimelineView(.everyMinute) { _ in
+                let now = Date()
+                let time = picked ?? now
+                let warning = manager.delayedProblem(request, at: time, now: now)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 12) {
+                            Image(systemName: request.timer == nil ? "play.fill" : "stop.fill")
+                                .font(.headline).foregroundStyle(.yellow)
+                                .frame(width: 44, height: 44).background(.black, in: Circle())
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(request.project.name).font(.title3.bold()).lineLimit(2)
+                                if let timer = request.timer {
+                                    Text("Oggi · In corso dalle \(TimeSegment.clock(timer.segment.start))")
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                } else {
+                                    Text("Oggi · Nuovo intervallo").font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            ForEach(offsets, id: \.self) { choice($0, now: now) }
+                        }
+                        picker(at: now)
+                        if let warning {
+                            Text(warning).font(.footnote).foregroundStyle(.red)
+                        } else {
+                            let duration = request.duration(at: time, now: now)
+                            Text(request.timer == nil ? "Tempo recuperato: \(minutesString(duration))"
+                                : "Durata da registrare: \(minutesString(duration))")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(18)
+                }
+                .safeAreaInset(edge: .bottom) {
+                    Button {
+                        let stamp = Date()
+                        if manager.applyDelayed(request, at: picked ?? stamp, now: stamp) { dismiss() }
+                    } label: {
+                        Text("\(request.action) alle \(NoteDay.string(time, format: "HH:mm"))")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
+                            .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    .disabled(warning != nil).opacity(warning == nil ? 1 : 0.5)
+                    .padding(.horizontal, 18).padding(.bottom, 12)
+                }
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("Pigia il tempo")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+            }
+            .storageErrors(manager)
+        }
+        .presentationDetents([.height(500), .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
 // MARK: - ContentView
 
 struct ContentView: View {
     @ObservedObject var projectManager: ProjectManager
+    @State private var delayed: DelayedPunch?
     @State private var showManager = false
     @State private var showNoSbatti = false
     @State private var showMedal = false
@@ -4328,7 +5645,7 @@ struct ContentView: View {
                         .frame(width: size, height: size)
                 }
             } else {
-                Button(action: { projectManager.tapTimer() }) {
+                Button(action: { if delayed == nil { projectManager.tapTimer() } }) {
                     Text("Pigia il tempo")
                         .font(size < 100 ? .headline : .title2)
                         .multilineTextAlignment(.center)
@@ -4336,6 +5653,12 @@ struct ContentView: View {
                         .frame(width: size, height: size)
                         .background(.black, in: Circle())
                 }
+                .contentShape(Circle())
+                .highPriorityGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                    choosePunchTime()
+                })
+                .accessibilityAction(named: "Scegli orario", choosePunchTime)
+                .accessibilityHint("Tieni premuto per scegliere un orario di oggi.")
                 .disabled(projectManager.currentProject == nil)
             }
 
@@ -4358,6 +5681,11 @@ struct ContentView: View {
         }
         .foregroundColor(.black)
         .frame(height: size)
+    }
+
+    private func choosePunchTime() {
+        isHomeSearchFocused = false
+        delayed = projectManager.delayedPunch()
     }
 
     private func lowerRow(size: CGFloat, list: [Project], width: CGFloat) -> some View {
@@ -4456,6 +5784,9 @@ struct ContentView: View {
             }
         }
         .storageErrors(projectManager)
+        .sheet(item: $delayed) { request in
+            DelayedPunchSheet(manager: projectManager, request: request)
+        }
         .sheet(isPresented: $showManager) {
             ProjectManagerView(projectManager: projectManager)
         }

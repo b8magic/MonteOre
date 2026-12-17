@@ -1011,6 +1011,547 @@ final class MonteOreTests: XCTestCase {
         XCTAssertTrue(open().activeTimers(now: now).isEmpty)
     }
 
+    func testDelayedStartAndStopSurviveReopenAndCannotBeReplayed() throws {
+        let pm = open()
+        XCTAssertTrue(pm.addProject(name: "Studio"))
+        let now = day(2026, 8, 3, 10).addingTimeInterval(32)
+        let request = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertNil(request.timer)
+        let start = now.addingTimeInterval(-15 * 60)
+        XCTAssertTrue(pm.applyDelayed(request, at: start, now: now))
+        XCTAssertFalse(pm.applyDelayed(request, at: start, now: now))
+        XCTAssertEqual(pm.projects[0].noteRows.map(\.orari), ["09:45-"])
+        let reopened = open()
+        let stop = try XCTUnwrap(reopened.delayedPunch(now: now))
+        XCTAssertEqual(stop.timer?.startedAt, start)
+        let end = now.addingTimeInterval(-5 * 60)
+        XCTAssertTrue(reopened.applyDelayed(stop, at: end, now: now))
+        XCTAssertFalse(reopened.applyDelayed(stop, at: end, now: now))
+        let after = open()
+        XCTAssertTrue(after.activeTimers(now: now).isEmpty)
+        XCTAssertEqual(after.projects[0].noteRows.map(\.orari), ["09:45-09:55"])
+        XCTAssertEqual(after.currentProject?.totalProjectMinutes, 10)
+    }
+
+    func testDelayedPunchNeverCrossesMidnightOrWritesFutureTime() throws {
+        let pm = open()
+        XCTAssertTrue(pm.addProject(name: "Notte"))
+        let midnight = day(2026, 4, 1)
+        let now = midnight.addingTimeInterval(150)
+        let start = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertFalse(pm.applyDelayed(start, at: now.addingTimeInterval(-300), now: now))
+        XCTAssertFalse(pm.applyDelayed(start, at: now.addingTimeInterval(60), now: now))
+        XCTAssertFalse(pm.applyDelayed(start, at: now, now: day(2026, 4, 2)))
+        XCTAssertTrue(pm.projects[0].noteRows.isEmpty)
+        XCTAssertTrue(pm.applyDelayed(start, at: midnight, now: now))
+        let stop = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertFalse(pm.applyDelayed(stop, at: midnight.addingTimeInterval(-1), now: now))
+        XCTAssertFalse(pm.applyDelayed(stop, at: now.addingTimeInterval(1), now: now))
+        XCTAssertTrue(pm.applyDelayed(stop, at: now, now: now))
+        XCTAssertEqual(pm.projects[0].noteRows.map(\.orari), ["00:00-00:02"])
+    }
+
+    func testDelayedManualTimeChecksOverlapInSameProjectOnly() throws {
+        let pm = open()
+        let now = day(2026, 12, 17, 15)
+        var data = ProjectLibrary()
+        let a = Project(name: "A", noteRows: [row("17/12/26", "09:00-10:75 12:00-13:07")])
+        data.projects = [a, Project(name: "B", noteRows: [row("17/12/26", "12:00-14:00 14:29-")])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let request = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertFalse(pm.applyDelayed(request, at: day(2026, 12, 17, 10), now: now))
+        XCTAssertEqual(pm.projects[0], a)
+        let exact = day(2026, 12, 17, 13).addingTimeInterval(7 * 60)
+        XCTAssertTrue(pm.applyDelayed(request, at: exact, now: now))
+        XCTAssertEqual(pm.activeTimers(now: now).count, 2)
+        XCTAssertEqual(pm.projects[0].noteRows.first?.orari, "09:00-10:75 12:00-13:07 13:07-")
+        let stop = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertFalse(pm.applyDelayed(stop, at: exact.addingTimeInterval(-1), now: now))
+        XCTAssertTrue(pm.applyDelayed(stop, at: exact.addingTimeInterval(22 * 60), now: now))
+        XCTAssertEqual(pm.projects[0].totalProjectMinutes, 135 + 67 + 22)
+        XCTAssertEqual(pm.activeTimers(now: now).map(\.projectID), [data.projects[1].id])
+    }
+
+    func testDelayedStopCannotChangeAnotherTimerOrUndoALiveStop() throws {
+        let pm = open()
+        let now = day(2026, 7, 3, 17)
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "A", noteRows: [
+            row("03/07/26", "14:00-   15:00- 16:00-16:05"), row("03/07/26", "08:05-")
+        ]), Project(name: "B")]
+        XCTAssertTrue(pm.importLibrary(data))
+        let stop = try XCTUnwrap(pm.delayedPunch(now: now))
+        let id = try XCTUnwrap(stop.timer?.id)
+        XCTAssertEqual(stop.timer?.segment.start, 15 * 60)
+        pm.select(pm.projects[1])
+        XCTAssertFalse(pm.applyDelayed(stop, at: now, now: now))
+        pm.select(pm.projects[0])
+        XCTAssertTrue(pm.stopTimer(id, now: now))
+        XCTAssertFalse(pm.applyDelayed(stop, at: now, now: now))
+        XCTAssertEqual(pm.projects[0].noteRows[0].orari, "14:00-   15:00-17:00 16:00-16:05")
+        XCTAssertEqual(pm.activeTimers(now: now).map(\.segment.start), [840, 485])
+    }
+
+    func testDelayedStartKeepsYesterdayOpenAndArchivesCompletedMonths() throws {
+        let pm = open()
+        let now = day(2027, 1, 1, 8)
+        XCTAssertTrue(pm.addProject(name: "Notte"))
+        XCTAssertTrue(pm.tapTimer(now: day(2026, 12, 31, 23)))
+        let start = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertNil(start.timer)
+        XCTAssertTrue(pm.applyDelayed(start, at: now.addingTimeInterval(-1800), now: now))
+        XCTAssertEqual(pm.backupProjects[0].noteRows[0].orari, "23:00-")
+        XCTAssertEqual(pm.projects[0].noteRows[0].orari, "07:30-")
+        XCTAssertEqual(pm.activeTimers(now: now).count, 2)
+        pm.select(pm.backupProjects.first)
+        XCTAssertNil(pm.delayedPunch(now: now))
+        XCTAssertEqual(open().library, pm.library)
+    }
+
+    func testDelayedPunchRefusesMalformedOrFutureStartAndFailedWrite() throws {
+        let pm = open()
+        let now = day(2026, 6, 1, 14)
+        XCTAssertTrue(pm.addProject(name: "Test"))
+        for token in ["12:75-", "15:30-"] {
+            XCTAssertTrue(pm.update(pm.projects[0]) { $0.noteRows = [row("1/6/26", token)] })
+            XCTAssertNil(pm.delayedPunch(now: now))
+            XCTAssertEqual(pm.projects.first?.noteRows.first?.orari, token)
+        }
+        XCTAssertTrue(pm.update(pm.projects[0]) { $0.noteRows = [row("1/6/26", "12:00-")] })
+        let stop = try XCTUnwrap(pm.delayedPunch(now: now))
+        try blockCommit()
+        XCTAssertFalse(pm.applyDelayed(stop, at: now.addingTimeInterval(-300), now: now))
+        XCTAssertEqual(pm.activeTimers(now: now).first?.id, stop.timer?.id)
+        XCTAssertEqual(open().library, pm.library)
+    }
+
+    private func gaps(_ pm: ProjectManager, at now: Date) -> [DayGap] {
+        HoursIndex(projects: pm.projects + pm.backupProjects)
+            .report(for: now, now: now).entries.compactMap(\.gap)
+    }
+
+    func testGapRespectsOverlapsAndExistingDayWithNonstandardFormatting() throws {
+        let pm = open()
+        var data = ProjectLibrary()
+        let now = day(2026, 6, 10, 17)
+        let work = NoteRow(giorno: "Lun 10/6/2026", orari: "08:00-10:75   12:00-13:00", note: "Consegna")
+        data.projects = [Project(name: "Pianta", noteRows: [work]),
+                         Project(name: "Preventivo", noteRows: [row("10/6/26", "11:00-11:30")])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let home = pm.currentID
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        XCTAssertEqual(gap, DayGap(day: day(2026, 6, 10), start: 690, end: 720))
+        let before = pm.timeRevision
+        XCTAssertTrue(pm.fillGap(gap, in: data.projects[0].id, now: now))
+        XCTAssertNotEqual(pm.timeRevision, before)
+        XCTAssertEqual(pm.currentID, home)
+        XCTAssertEqual(pm.projects[0].noteRows.count, 1)
+        let actual = pm.projects[0].noteRows[0]
+        XCTAssertEqual(actual.id, work.id)
+        XCTAssertEqual(actual.giorno, work.giorno)
+        XCTAssertEqual(actual.note, work.note)
+        XCTAssertEqual(actual.orari, "08:00-10:75   11:30-12:00 12:00-13:00")
+        let report = HoursIndex(projects: pm.projects).report(for: now, now: now)
+        XCTAssertEqual(report.covered, 300)
+        XCTAssertEqual(report.registered, 315)
+        XCTAssertTrue(gaps(pm, at: now).isEmpty)
+        XCTAssertFalse(pm.fillGap(gap, in: pm.projects[1].id, now: now))
+        XCTAssertEqual(open().library, pm.library)
+    }
+
+    func testGapReturnsToSameSelectionAndCanUseHiddenArchiveWithYearFilter() throws {
+        let pm = open()
+        let now = day(2026, 12, 17, 15)
+        var data = ProjectLibrary()
+        let hidden = ProjectLabel(title: "Nascosta", color: "#222222", weeklyGoalMinutes: 60)
+        data.labels = [hidden]
+        data.projects = [Project(name: "Sala", noteRows: [row("17/12/26", "08:15-09:00 09:30-10:00"),
+                                                         row("17/12", "09:00-09:30")])]
+        data.backupProjects = [
+            Project(name: "Sala", noteRows: [row("16/12/26"), row("18/12/26")], labelID: hidden.id, archiveYear: 2026),
+            Project(name: "Sala Dicembre 25", archiveYear: 2025)
+        ]
+        data.preferences.selectedBackupYears = [2025]
+        data.preferences.hiddenBackupLabelIDs = [hidden.id]
+        data.preferences.collapsedBackupLabelIDs = [hidden.id]
+        data.preferences.pastMonthsVisible = false
+        XCTAssertTrue(pm.importLibrary(data))
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        let before = pm.preferences
+        XCTAssertTrue(pm.fillGap(gap, in: data.backupProjects[0].id, now: now))
+        XCTAssertEqual(pm.preferences, before)
+        XCTAssertEqual(pm.projects, data.projects)
+        XCTAssertEqual(pm.backupProjects[0].noteRows.map(\.orari), ["09:00-10:00", "09:00-09:30", "09:00-10:00"])
+        let restored = open()
+        XCTAssertEqual(restored.library, pm.library)
+        XCTAssertEqual(restored.currentID, data.projects[0].id)
+        let index = HoursIndex(projects: restored.projects + restored.backupProjects)
+        XCTAssertEqual(index.totals(from: now, to: now)[hidden.id], 30)
+        XCTAssertEqual(index.issues.map(\.reason), [.missingYear])
+        XCTAssertEqual(index.report(for: now, now: now).covered, 105)
+    }
+
+    func testFillingBeforeAnOpenTimerPreservesItsIDAndShortTap() throws {
+        let pm = open()
+        let started = day(2026, 6, 10, 10).addingTimeInterval(53)
+        let now = started.addingTimeInterval(45 * 60)
+        XCTAssertTrue(pm.addProject(name: "Altro"))
+        XCTAssertTrue(pm.tapTimer(now: day(2026, 6, 10, 8)))
+        XCTAssertTrue(pm.tapTimer(now: day(2026, 6, 10, 9)))
+        XCTAssertTrue(pm.addProject(name: "In corso"))
+        XCTAssertTrue(pm.tapTimer(now: started))
+        let timer = try XCTUnwrap(pm.activeTimers(now: now).first)
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        XCTAssertTrue(pm.fillGap(gap, in: timer.projectID, now: now))
+        XCTAssertEqual(pm.activeTimers(now: now), [timer])
+        XCTAssertEqual(pm.currentProject?.noteRows.map(\.orari), ["09:00-10:00", "10:00-"])
+        XCTAssertEqual(pm.currentProject?.noteRows.last?.timerStartedAt, started)
+        XCTAssertEqual(open().activeTimers(now: now), [timer])
+        XCTAssertTrue(pm.tapTimer(now: now))
+        XCTAssertTrue(pm.activeTimers(now: now).isEmpty)
+        XCTAssertEqual(pm.currentProject?.noteRows.last?.orari, "10:00-10:45")
+    }
+
+    func testGapDoesNotRewriteAmbiguousManualTokensOrOtherOpenIntervals() throws {
+        let pm = open()
+        let now = day(2026, 2, 1, 16)
+        let manual = row("1/2/26", "08:00-09:15 ?")
+        let live = row("1/2/26", "10:00-  11:00-")
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "Uno", noteRows: [manual, live])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let ids = pm.activeTimers(now: now).map(\.id)
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        XCTAssertTrue(pm.fillGap(gap, in: pm.projects[0].id, now: now))
+        XCTAssertEqual(pm.projects[0].noteRows.map(\.orari), ["08:00-09:15 ?", "09:15-10:00", "10:00-  11:00-"])
+        XCTAssertEqual(pm.projects[0].noteRows.first, manual)
+        XCTAssertEqual(pm.projects[0].noteRows.last, live)
+        XCTAssertEqual(pm.activeTimers(now: now).map(\.id), ids)
+        XCTAssertTrue(pm.stopTimer(ids[1], now: now))
+        XCTAssertEqual(pm.projects[0].noteRows.last?.orari, "10:00-16:00  11:00-")
+    }
+
+    func testGapIsRevalidatedForStaleFutureAndWrongProject() throws {
+        let pm = open()
+        let now = day(2026, 5, 1, 12)
+        let actual = day(2026, 5, 1, 16)
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "Uno", noteRows: [row("1/5/26", "10:00-11:00 13:00-13:30")]),
+                         Project(name: "Due")]
+        XCTAssertTrue(pm.importLibrary(data))
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        XCTAssertFalse(gap.hasElapsed(at: now))
+        XCTAssertFalse(pm.fillGap(gap, in: pm.projects[1].id, now: now))
+        XCTAssertFalse(pm.fillGap(gap, in: UUID(), now: actual))
+        XCTAssertEqual(pm.projects, data.projects)
+        XCTAssertTrue(pm.update(pm.projects[0]) { $0.noteRows.append(row("1/5/26", "11:05-11:30")) })
+        let latest = pm.library
+        XCTAssertFalse(pm.fillGap(gap, in: pm.projects[1].id, now: actual))
+        XCTAssertEqual(pm.library, latest)
+        XCTAssertEqual(open().library, latest)
+    }
+
+    func testFillingGapIsAtomicIncludingWhenASecondWindowChangedTheLibrary() throws {
+        let pm = open()
+        let now = day(2026, 5, 1, 16)
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "Uno", noteRows: [row("1/5/26", "10:00-11:00 13:00-13:30")])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        let otherWindow = open()
+        XCTAssertTrue(pm.addProject(name: "Nuovo"))
+        XCTAssertFalse(otherWindow.fillGap(gap, in: pm.projects[0].id, now: now))
+        XCTAssertEqual(open().library, pm.library)
+        let initial = pm.library
+        try blockCommit()
+        XCTAssertFalse(pm.fillGap(gap, in: pm.projects[0].id, now: now))
+        XCTAssertEqual(pm.library, initial)
+        XCTAssertEqual(open().library, initial)
+    }
+
+    func testStatsAcrossNewYearAndDailyAverages() throws {
+        let work = ProjectLabel(title: "Lavoro", color: "#12A456")
+        let current = Project(name: "Nuovo", noteRows: [
+            row("1/1/27", "08:00-10:00 10:30-11:00 11:10-"),
+            row("02/01/2027", "07:00-07:21"), row("03/01/27", "10:00-11:00"),
+            row("1/1", "10:00-11:00")
+        ], labelID: work.id)
+        let past = Project(name: "Archivio", noteRows: [
+            row("31/12/26", "23:00-25:00"), row("01/01/27", "08:00-09:00")
+        ])
+        let now = day(2027, 1, 2, 15)
+        let index = HoursIndex(projects: [current, past])
+        let stats = HourStats(index: index, scale: .days, date: now, now: now, filter: .all)
+        XCTAssertEqual(stats.range, day(2026, 12, 28)...day(2027, 1, 3))
+        XCTAssertEqual(stats.buckets.map(\.minutes), [0, 0, 0, 120, 210, 21, 0])
+        XCTAssertEqual(stats.activeDays, 3)
+        XCTAssertEqual(stats.days, 6)
+        XCTAssertEqual(stats.minutes, 351)
+        XCTAssertEqual(stats.average(activeOnly: true), 117)
+        XCTAssertEqual(stats.average(activeOnly: false), 59)
+        let label = HourStats(index: index, scale: .days, date: now, now: now, filter: .label(work.id))
+        XCTAssertEqual(label.minutes, 171)
+        XCTAssertEqual(label.average(activeOnly: true), 86)
+        let noLabel = HourStats(index: index, scale: .calendar, date: now, now: now, filter: .label(nil))
+        XCTAssertEqual(noLabel.buckets.count, 31)
+        XCTAssertEqual(noLabel.minutes, 60)
+        XCTAssertEqual(noLabel.activeDays, 1)
+        XCTAssertEqual(noLabel.days, 2)
+        XCTAssertEqual(noLabel.average(activeOnly: false), 30)
+        XCTAssertEqual(index.issues.map(\.reason), [.missingYear])
+    }
+
+    func testCalendarWeeksAndMonthsAgreeDuringLeapYearsAndDST() {
+        let rows = [row("31/1/24"), row("1/2/24"), row("29/2/24", "10:00-11:30"), row("1/3/24"),
+                    row("31/3/24"), row("27/10/24"), row("31/12/24"), row("1/1/25")]
+        let index = HoursIndex(projects: [Project(name: "Test", noteRows: rows)])
+        let now = day(2025, 1, 3)
+        let date = day(2024, 2, 28)
+        let calendar = HourStats(index: index, scale: .calendar, date: date, now: now, filter: .all)
+        XCTAssertEqual(calendar.buckets.count, 29)
+        XCTAssertEqual(calendar.buckets.last?.minutes, 90)
+        let weeks = HourStats(index: index, scale: .weeks, date: date, now: now, filter: .all)
+        XCTAssertEqual(weeks.buckets.map(\.minutes), [60, 0, 0, 0, 90])
+        XCTAssertEqual(weeks.buckets.first?.start, day(2024, 2, 1))
+        XCTAssertEqual(weeks.buckets.last?.end, day(2024, 2, 29))
+        XCTAssertEqual(weeks.minutes, calendar.minutes)
+        let year = HourStats(index: index, scale: .months, date: date, now: now, filter: .all)
+        XCTAssertEqual(year.days, 366)
+        XCTAssertEqual(year.activeDays, 7)
+        XCTAssertEqual(year.buckets.map(\.minutes), [60, 150, 120, 0, 0, 0, 0, 0, 0, 60, 0, 60])
+        XCTAssertEqual(year.minutes, 450)
+        XCTAssertEqual(year.average(activeOnly: true), 64)
+    }
+
+    func testStatsEmptyAndExtremeManualTimes() {
+        let now = day(2026, 3, 10)
+        let index = HoursIndex(projects: [Project(name: "Test", noteRows: [
+            row("1/3/26", "09:00-"), row("5/3/26", ""), row("32/3/26")
+        ])])
+        let empty = HourStats(index: index, scale: .calendar, date: now, now: now, filter: .all)
+        XCTAssertEqual(empty.days, 10)
+        XCTAssertEqual(empty.activeDays, 0)
+        XCTAssertEqual(empty.average(activeOnly: true), 0)
+        XCTAssertEqual(empty.average(activeOnly: false), 0)
+        let edge = TimeSegment.clock(Int.max)
+        let huge = Project(name: "Ore", noteRows: [row("9/3/26", "0:00-\(edge)"), row("10/3/26")])
+        let stats = HourStats(index: HoursIndex(projects: [huge]), scale: .months, date: now, now: now, filter: .all)
+        XCTAssertEqual(stats.minutes, Int.max)
+        XCTAssertEqual(stats.average(activeOnly: true), Int.max / 2 + 1)
+    }
+
+    func testReportRequiresWholeClosedRowAndKeepsOriginalManualTimes() throws {
+        let pm = open()
+        var data = ProjectLibrary()
+        let work = row("04/05/26", "09:00-10:75   12:00-13:15")
+        data.projects = [Project(name: "Situazione", noteRows: [
+            work, row("04/05/26", "13:15-14:00 14:30-"), row("04/05/26", "09:00-10:00 ?"),
+            row("04/05/26", "15:00-12:00"), row("04/05/26", ""), row("4/5", "10:00-11:00")
+        ])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let all = ReportRow.collect(current: pm.projects, past: [])
+        XCTAssertEqual(all.map(\.status), [.pending, .open, .incomplete, .incomplete])
+        let date = day(2026, 5, 4)
+        let before = ReportSummary(all, from: date, to: date, projects: nil, filter: .pending)
+        XCTAssertEqual(before.pending, 210)
+        XCTAssertEqual(before.open, 1)
+        XCTAssertEqual(before.incomplete, 2)
+        XCTAssertEqual(before.rows.count, 1)
+        XCTAssertFalse(pm.setReported(all, reported: true))
+        XCTAssertEqual(pm.library, data)
+        XCTAssertTrue(pm.setReported(before.rows, reported: true))
+        XCTAssertEqual(pm.projects[0].noteRows[0].orari, work.orari)
+        XCTAssertEqual(pm.projects[0].noteRows[0].id, work.id)
+        XCTAssertEqual(pm.activeTimers(now: day(2026, 5, 4, 16)).count, 1)
+        XCTAssertFalse(pm.setReported(before.rows, reported: true))
+        let restored = open()
+        let items = ReportRow.collect(current: restored.projects, past: [])
+        let summary = ReportSummary(items, from: date, to: date, projects: nil, filter: .reported)
+        XCTAssertEqual(summary.rows.count, 1)
+        XCTAssertEqual(summary.reported, 210)
+        XCTAssertEqual(summary.pending, 0)
+        XCTAssertTrue(restored.setReported(summary.rows, reported: false))
+        XCTAssertEqual(open().library, data)
+    }
+
+    func testReportStatusComparesDatesAndIntervalsNotNoteTextOrWhitespace() throws {
+        let pm = open()
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "Cantiere", noteRows: [row("15/3/26", "08:00-10:00 10:30-11:00")])]
+        XCTAssertTrue(pm.importLibrary(data))
+        func records() -> [ReportRow] { ReportRow.collect(current: pm.projects, past: []) }
+        XCTAssertTrue(pm.setReported(records(), reported: true))
+        let first = pm.projects[0]
+        var revised = first.noteRows
+        revised[0].note = "Solo il testo"
+        revised[0].giorno = "Domenica 15/03/2026"
+        revised[0].orari = "08:00-10:00\n  10:30-11:00"
+        XCTAssertTrue(pm.saveRows(revised, for: first))
+        XCTAssertEqual(records().first?.status, .reported)
+        revised[0].orari = "08:05-10:05 10:30-11:00"
+        XCTAssertTrue(pm.saveRows(revised, for: pm.projects[0]))
+        XCTAssertEqual(records().first?.status, .review)
+        XCTAssertTrue(pm.setReported(records(), reported: true))
+        var changed = pm.projects[0].noteRows
+        changed[0].giorno = "16/03/26"
+        XCTAssertTrue(pm.saveRows(changed, for: pm.projects[0]))
+        let altered = records()
+        XCTAssertEqual(altered.first?.status, .review)
+        let date = day(2026, 3, 16)
+        XCTAssertEqual(ReportSummary(altered, from: date, to: date, projects: nil, filter: .pending).pending, 150)
+        XCTAssertTrue(pm.setReported(altered, reported: true))
+        XCTAssertTrue(pm.tapTimer(now: day(2026, 3, 16, 13)))
+        XCTAssertEqual(records().first?.status, .open)
+        XCTAssertTrue(pm.tapTimer(now: day(2026, 3, 16, 14)))
+        XCTAssertEqual(records().first?.status, .review)
+        XCTAssertEqual(open().library, pm.library)
+    }
+
+    func testReportRangeSelectionAndAtomicCommitAcrossHiddenArchivedProjects() throws {
+        let pm = open()
+        var data = ProjectLibrary()
+        let label = ProjectLabel(title: "Nascosta", color: "#1778E9")
+        let sameID = row("15/05/26", "11:00-11:30")
+        data.projects = [Project(name: "Studio", noteRows: [row("16/05/26"), sameID])]
+        data.backupProjects = [Project(name: "Studio", noteRows: [sameID, row("14/05/26")], labelID: label.id)]
+        data.labels = [label]
+        data.preferences.hiddenBackupLabelIDs = [label.id]
+        data.preferences.pastMonthsVisible = false
+        XCTAssertTrue(pm.importLibrary(data))
+        let all = ReportRow.collect(current: pm.projects, past: pm.backupProjects)
+        XCTAssertEqual(Set(all.map(\.id)).count, 4)
+        let a = day(2026, 5, 15, 11)
+        let b = day(2026, 5, 16, 20)
+        let selected = ReportSummary(all, from: b, to: a, projects: nil, filter: .pending)
+        XCTAssertEqual(selected.pending, 120)
+        XCTAssertTrue(pm.setReported(selected.rows, reported: true))
+        let restored = open()
+        let current = ReportRow.collect(current: restored.projects, past: restored.backupProjects)
+        XCTAssertEqual(ReportSummary(current, from: b, to: a, projects: nil, filter: .reported).reported, 120)
+        let hidden = ReportSummary(current, from: day(2026, 5, 1), to: b,
+                                   projects: [data.backupProjects[0].id], filter: .all)
+        XCTAssertEqual(hidden.reported, 30)
+        XCTAssertEqual(hidden.pending, 60)
+        XCTAssertTrue(hidden.rows.allSatisfy(\.archived))
+        XCTAssertEqual(restored.currentID, data.projects[0].id)
+        XCTAssertEqual(restored.preferences, pm.preferences)
+        XCTAssertEqual(restored.projects[0].totalProjectMinutes, 90)
+    }
+
+    func testReportSnapshotAndProjectFilterPersistInJSONAndAfterMonthChange() throws {
+        let pm = open()
+        var data = ProjectLibrary()
+        let original = Project(name: "Archivio", noteRows: [row("31/12/26", "23:00-25:29")])
+        data.projects = [original, Project(name: "Altro")]
+        XCTAssertTrue(pm.importLibrary(data))
+        let oldData = try JSONEncoder().encode(pm.library)
+        let legacy = try JSONDecoder().decode(ProjectLibrary.self, from: oldData)
+        XCTAssertNil(legacy.projects[0].noteRows.first?.reported)
+        XCTAssertNil(legacy.preferences.reportProjectIDs)
+        pm.setPreference(\.reportProjectIDs, [original.id])
+        XCTAssertTrue(pm.setReported(ReportRow.collect(current: pm.projects, past: []), reported: true))
+        XCTAssertTrue(pm.tapTimer(now: day(2027, 1, 1, 8)))
+        let archive = try XCTUnwrap(pm.backupProjects.first)
+        XCTAssertEqual(pm.preferences.reportProjectIDs, [original.id, archive.id])
+        let dataWithReports = try JSONEncoder().encode(pm.library)
+        let decoded = try JSONDecoder().decode(ProjectLibrary.self, from: dataWithReports)
+        XCTAssertEqual(decoded, pm.library)
+        XCTAssertEqual(open().library, decoded)
+        let items = ReportRow.collect(current: decoded.projects, past: decoded.backupProjects)
+        XCTAssertEqual(items.map(\.status), [.open, .reported])
+        XCTAssertEqual(items.last?.minutes, 149)
+        XCTAssertTrue(pm.importLibrary(legacy))
+        XCTAssertNil(pm.preferences.reportProjectIDs)
+        XCTAssertTrue(pm.importLibrary(decoded))
+        XCTAssertEqual(pm.library, decoded)
+    }
+
+    func testReportRejectsStaleAndFailedBulkUpdatesWithoutPartialWrites() throws {
+        let pm = open()
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "A", noteRows: [row("1/1/26")]),
+                         Project(name: "B", noteRows: [row("2/1/26")])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let first = pm.projects[0]
+        let stale = ReportRow.collect(current: pm.projects, past: [])
+        XCTAssertTrue(pm.update(first) { $0.noteRows[0].orari = "08:00-11:30" })
+        let before = pm.library
+        XCTAssertFalse(pm.setReported(stale, reported: true))
+        XCTAssertEqual(pm.library, before)
+        let batch = ReportRow.collect(current: pm.projects, past: [])
+        XCTAssertFalse(pm.setReported([], reported: true))
+        try blockCommit()
+        XCTAssertFalse(pm.setReported(batch, reported: true))
+        XCTAssertEqual(pm.library, before)
+        XCTAssertEqual(open().library, before)
+    }
+
+    func testReportAfterGapFillingAndCompetingEditor() throws {
+        let pm = open()
+        let now = day(2026, 6, 17, 18)
+        var data = ProjectLibrary()
+        data.projects = [Project(name: "Unica", noteRows: [row("17/6/26", "08:00-10:00 10:15-12:00")])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let old = pm.projects[0]
+        XCTAssertTrue(pm.setReported(ReportRow.collect(current: pm.projects, past: []), reported: true))
+        XCTAssertFalse(pm.saveRows(old.noteRows, for: old))
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        XCTAssertTrue(pm.fillGap(gap, in: old.id, now: now))
+        let items = ReportRow.collect(current: pm.projects, past: [])
+        XCTAssertEqual(items.first?.status, .review)
+        XCTAssertEqual(items.first?.minutes, 240)
+        XCTAssertTrue(pm.setReported(items, reported: true))
+        XCTAssertEqual(ReportRow.collect(current: open().projects, past: []).first?.status, .reported)
+    }
+
+    func testDelayedFixedSelectionAfterMinuteChangeAndAmbiguousRows() throws {
+        let pm = open()
+        let now = day(2026, 6, 15, 13).addingTimeInterval(59)
+        let later = now.addingTimeInterval(5)
+        var data = ProjectLibrary()
+        let morning = NoteRow(giorno: "15/6/26", orari: "08:00-09:00", note: "Cliente 1")
+        let second = NoteRow(giorno: "15/6/26", orari: "09:30-11:00", note: "Cliente 2")
+        data.projects = [Project(name: "Studio", noteRows: [morning, second])]
+        XCTAssertTrue(pm.importLibrary(data))
+        let gap = try XCTUnwrap(gaps(pm, at: now).first)
+        XCTAssertTrue(pm.fillGap(gap, in: pm.projects[0].id, now: now))
+        XCTAssertEqual(pm.projects[0].noteRows.map(\.note), ["Cliente 1", "", "Cliente 2"])
+        let start = try XCTUnwrap(pm.delayedPunch(now: now))
+        let selected = now.addingTimeInterval(-15 * 60)
+        XCTAssertEqual(start.duration(at: selected, now: later), 16)
+        XCTAssertTrue(pm.applyDelayed(start, at: selected, now: later))
+        XCTAssertEqual(pm.activeTimers(now: later).first?.startedAt, selected)
+        XCTAssertTrue(pm.tapTimer(now: later))
+        XCTAssertEqual(pm.currentProject?.noteRows.last?.orari, "09:30-11:00 12:45-13:01")
+    }
+
+    func testReportSelectionSurvivesOnlyUnchangedRowsWhenReturningFromOtherApps() throws {
+        var p = Project(name: "Registro", noteRows: [row("17/12/26"), row("16/12/26"), row("15/12/26")])
+        let original = ReportRow.collect(current: [p], past: [])
+        let keys = Set(original.map(\.id))
+        XCTAssertEqual(ReportRow.retainedSelection(keys, before: original, after: original), keys)
+        p.noteRows[1].orari = "08:00-11:00"
+        p.noteRows.removeLast()
+        let after = ReportRow.collect(current: [p], past: [])
+        XCTAssertEqual(ReportRow.retainedSelection(keys, before: original, after: after), [original[0].id])
+        p.name = "Altro progetto"
+        XCTAssertTrue(ReportRow.retainedSelection(keys, before: original,
+                                                  after: ReportRow.collect(current: [p], past: [])).isEmpty)
+    }
+
+    func testHourChartScaleIsLinearAndCoversVeryLargeValues() {
+        let now = day(2026, 8, 25, 16)
+        for minutes in [0, 5, 65, 92, 250, 360, 960, 100000, Int.max] {
+            let item = Project(name: "Dati", noteRows: [row("25/08/26", "00:00-" + TimeSegment.clock(minutes))])
+            let index = HoursIndex(projects: [item])
+            let stats = HourStats(index: index, scale: .days, date: now, now: now, filter: .all)
+            XCTAssertTrue((1...4).contains(stats.axis.count))
+            XCTAssertGreaterThanOrEqual(Double(stats.axis.step) * Double(stats.axis.count), Double(minutes))
+            if minutes == 360 { XCTAssertEqual(stats.axis.step, 120) }
+            if minutes == 0 { XCTAssertEqual(stats.axis.step, 15) }
+        }
+    }
+
     func testGoalRoundingNeverPromisesAnUnreachedTarget() {
         XCTAssertEqual(GoalProgress(confirmed: 126*60, goal: 160*60).percent, "79%")
         XCTAssertEqual(GoalProgress(confirmed: 8*60, goal: 12*60).percent, "67%")
