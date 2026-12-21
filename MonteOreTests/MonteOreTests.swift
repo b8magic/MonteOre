@@ -1209,7 +1209,7 @@ final class MonteOreTests: XCTestCase {
         XCTAssertEqual(open().activeTimers(now: now), [timer])
         XCTAssertTrue(pm.tapTimer(now: now))
         XCTAssertTrue(pm.activeTimers(now: now).isEmpty)
-        XCTAssertEqual(pm.currentProject?.noteRows.last?.orari, "10:00-10:45")
+        XCTAssertEqual(pm.currentProject?.noteRows.map(\.orari), ["09:00-10:00 10:00-10:45"])
     }
 
     func testGapDoesNotRewriteAmbiguousManualTokensOrOtherOpenIntervals() throws {
@@ -1515,14 +1515,14 @@ final class MonteOreTests: XCTestCase {
         XCTAssertTrue(pm.importLibrary(data))
         let gap = try XCTUnwrap(gaps(pm, at: now).first)
         XCTAssertTrue(pm.fillGap(gap, in: pm.projects[0].id, now: now))
-        XCTAssertEqual(pm.projects[0].noteRows.map(\.note), ["Cliente 1", "", "Cliente 2"])
+        XCTAssertEqual(pm.projects[0].noteRows.map(\.note), ["Cliente 1\nCliente 2"])
         let start = try XCTUnwrap(pm.delayedPunch(now: now))
         let selected = now.addingTimeInterval(-15 * 60)
         XCTAssertEqual(start.duration(at: selected, now: later), 16)
         XCTAssertTrue(pm.applyDelayed(start, at: selected, now: later))
         XCTAssertEqual(pm.activeTimers(now: later).first?.startedAt, selected)
         XCTAssertTrue(pm.tapTimer(now: later))
-        XCTAssertEqual(pm.currentProject?.noteRows.last?.orari, "09:30-11:00 12:45-13:01")
+        XCTAssertEqual(pm.currentProject?.noteRows.map(\.orari), ["08:00-09:00 09:00-09:30 09:30-11:00 12:45-13:01"])
     }
 
     func testReportSelectionSurvivesOnlyUnchangedRowsWhenReturningFromOtherApps() throws {
@@ -1954,7 +1954,7 @@ final class MonteOreTests: XCTestCase {
         XCTAssertEqual(daily.registered, 335)
         XCTAssertEqual(index.issues.count, 1)
         XCTAssertEqual(try ProjectLibrary.importFile(pm.getExportURL(directory: root)), pm.library)
-        XCTAssertTrue(try String(contentsOf: pm.getCSVExportURL(directory: root), encoding: .utf8).contains("≈ 07:25-09:00 10:00-13:00"))
+        XCTAssertTrue(try String(contentsOf: pm.getCSVExportURL(directory: root), encoding: .utf8).contains("≈ 07:25-09:00 ≈ 10:00-13:00"))
         XCTAssertTrue(pm.setReported(report, reported: true))
         var changed = rows[0]
         changed.note = "Correzione"
@@ -2090,7 +2090,7 @@ final class MonteOreTests: XCTestCase {
         XCTAssertNil(index.projectTotals(from: day(2026, 1, 1), to: now)[a.id])
     }
 
-    func testMemoryDoesNotChangeShortPunchOrAppendToRecalledRow() throws {
+    func testMemoryPreservesRunningPunchAndConsolidatesOnStop() throws {
         let pm = open()
         XCTAssertTrue(pm.addProject(name: "Studio"))
         let now = day(2026, 12, 12, 16)
@@ -2102,9 +2102,9 @@ final class MonteOreTests: XCTestCase {
         XCTAssertTrue(pm.recordMemory(plan, for: p, now: now))
         XCTAssertEqual(pm.activeTimers(now: now).first?.id, before.id)
         XCTAssertTrue(pm.tapTimer(now: now.addingTimeInterval(3600)))
-        XCTAssertEqual(pm.projects[0].noteRows.map(\.orari), ["16:00-17:00", "08:00-10:00"])
+        XCTAssertEqual(pm.projects[0].noteRows.map(\.orari), ["08:00-10:00 16:00-17:00"])
         XCTAssertTrue(pm.activeTimers(now: now.addingTimeInterval(3600)).isEmpty)
-        XCTAssertEqual(open().projects[0].noteRows.last?.recalled, true)
+        XCTAssertEqual(open().projects[0].noteRows.first?.displayedTimes, "≈ 08:00-10:00 16:00-17:00")
         XCTAssertFalse(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
         XCTAssertEqual(pm.projects[0].totalProjectMinutes, 180)
     }
@@ -2215,7 +2215,7 @@ final class MonteOreTests: XCTestCase {
         XCTAssertEqual(pm.activeTimers(now: now).count, 1)
         XCTAssertTrue(pm.tapTimer(now: now))
         XCTAssertTrue(pm.activeTimers(now: now).isEmpty)
-        XCTAssertEqual(pm.currentProject?.noteRows.map(\.orari), ["11:00-12:00", "09:00-10:00"])
+        XCTAssertEqual(pm.currentProject?.noteRows.map(\.orari), ["09:00-10:00 11:00-12:00"])
         XCTAssertEqual(open().currentProject?.totalProjectMinutes, 120)
     }
 
@@ -2275,6 +2275,416 @@ final class MonteOreTests: XCTestCase {
         XCTAssertEqual(reread.backupProjects.first?.noteRows, [rows[1]])
         XCTAssertEqual(reread.currentProject?.noteRows.first?.keepInPlace, true)
         XCTAssertEqual(ProjectHistory(original, in: reread.library).totals[2026], 240)
+    }
+
+    // MARK: - Date e intervalli della stessa nota
+
+    func testSaveConsolidatesDatesWithoutLosingNotesEstimatesDuplicatesOrTotals() throws {
+        let p = Project(name: "Riprese")
+        let pm = install([p])
+        let morning = NoteRow(giorno: "Martedì 2/6/2026", orari: "09:00-10:75", note: "Cliente 1")
+        var estimate = NoteRow(giorno: "02/06/26", orari: "18:00-19:00 08:00-09:00", note: "Cliente 2")
+        estimate.recalled = true
+        let overnight = row("2/6/26", "23:00-25:29")
+        let duplicate = row("02/06/26", "09:00-10:75")
+        let otherDay = row("3/6/26")
+        let edited = [otherDay, morning, estimate, overnight, duplicate]
+        let now = day(2026, 6, 5)
+        XCTAssertTrue(pm.saveRows(edited, for: p, now: now))
+        let actual = try XCTUnwrap(open().currentProject)
+        XCTAssertEqual(actual.noteRows.count, 2)
+        XCTAssertEqual(actual.noteRows.last, otherDay)
+        let merged = actual.noteRows[0]
+        XCTAssertEqual(merged.id, morning.id)
+        XCTAssertEqual(merged.giorno, morning.giorno)
+        XCTAssertEqual(merged.note, "Cliente 1\nCliente 2")
+        XCTAssertEqual(merged.displayedTimes, "≈ 08:00-09:00 09:00-10:75 09:00-10:75 ≈ 18:00-19:00 23:00-25:29")
+        XCTAssertEqual(merged.recalledPositions, [0, 3])
+        XCTAssertNil(merged.recalled)
+        XCTAssertEqual(merged.totalMinutes, 539)
+        XCTAssertEqual(actual.totalProjectMinutes, edited.map(\.totalMinutes).reduce(0, +))
+        let daily = HoursIndex(projects: [actual]).report(for: day(2026, 6, 2), now: now)
+        XCTAssertEqual(daily.entries.map(\.interval.recalled), [true, false, false, true, false])
+        XCTAssertEqual(daily.registered, 539)
+        XCTAssertEqual(daily.covered, 404)
+        XCTAssertEqual(ReportRow.collect(current: [actual], past: []).count, 2)
+        XCTAssertEqual(try ProjectLibrary.importFile(pm.getExportURL(directory: root)), pm.library)
+        XCTAssertTrue(try String(contentsOf: pm.getCSVExportURL(directory: root), encoding: .utf8).contains(merged.displayedTimes))
+        XCTAssertTrue(pm.saveRows(actual.noteRows, for: actual, now: now))
+        XCTAssertEqual(open().projects, [actual])
+    }
+
+    func testEstimateMovesWithTheTokenWhileUnchangedTokensKeepTheirOrigin() throws {
+        var row = row("12/2/26", "08:00-09:00 15:00-16:00")
+        row.recalled = true
+        let oldData = try JSONEncoder().encode(row)
+        XCTAssertFalse(String(decoding: oldData, as: UTF8.self).contains("recalledPositions"))
+        row = try JSONDecoder().decode(NoteRow.self, from: oldData)
+        row.orari = "15:00-16:00 11:30-13:00 08:00-09:00"
+        XCTAssertEqual(row.displayedTimes, "≈ 15:00-16:00 11:30-13:00 ≈ 08:00-09:00")
+        let sorted = try XCTUnwrap(NoteDay.consolidated([row]).first)
+        XCTAssertEqual(sorted.displayedTimes, "≈ 08:00-09:00 11:30-13:00 ≈ 15:00-16:00")
+        row = sorted
+        row.orari = "08:00-09:15 11:30-13:00 15:00-16:00"
+        XCTAssertEqual(row.displayedTimes, "08:00-09:15 11:30-13:00 ≈ 15:00-16:00")
+        row.orari = "08:00-09:15\t15:00-16:00"
+        XCTAssertEqual(row.recalledPositions, [1])
+        row.orari = "08:00-09:15 15:00-17:00"
+        XCTAssertNil(row.recalled)
+        XCTAssertNil(row.recalledPositions)
+        XCTAssertEqual(row.displayedTimes, row.orari)
+    }
+
+    func testConsolidationDoesNotTouchUnparseableRowsOrUnrelatedDates() {
+        let incomplete = row("3/6/26", "09:00-10:00 ???")
+        let backwards = row("3/6/26", "12:00-11:00")
+        let missing = row("3/6", "11:00-11:05")
+        let invalid = row("31/02/26")
+        let blank = row("", "")
+        let manual = row("03/06/26", "13:00-14:00")
+        let live = row("3/6/26", "15:00-")
+        let other = [row("04/06/26", "11:00-12:00"), row("04/06/26")]
+        let existing = [incomplete, backwards, missing, missing, invalid, blank, live] + other
+        var annotation = NoteRow(giorno: "3/6/26", orari: "", note: "Da rileggere")
+        annotation.keepInPlace = true
+        let input = existing + [manual, row("3/6/2026", "09:00-10:75"), annotation]
+        let output = NoteDay.consolidated(input, on: [day(2026, 6, 3)])
+        XCTAssertEqual(Array(output.dropLast()), existing)
+        XCTAssertEqual(output.last?.orari, "09:00-10:75 13:00-14:00")
+        XCTAssertEqual(output.last?.note, "Da rileggere")
+        XCTAssertEqual(output.last?.keepInPlace, true)
+        XCTAssertEqual(output.last?.id, manual.id)
+    }
+
+    func testConsolidationRetainsReportedOnlyIfAllIntervalsWereReported() throws {
+        let date = day(2026, 3, 5)
+        var a = row("05/03/26", "15:00-16:00")
+        var b = row("5/3/26", "11:00-11:30")
+        func status() -> ReportRow.Status? {
+            let item = Project(name: "Film", noteRows: NoteDay.consolidated([a, b]))
+            XCTAssertEqual(item.noteRows.count, 1)
+            return ReportRow.collect(current: [item], past: []).first?.status
+        }
+        XCTAssertEqual(status(), .pending)
+        a.reported = ReportStamp(day: date, segments: a.segments)
+        XCTAssertEqual(status(), .review)
+        b.reported = ReportStamp(day: date, segments: b.segments)
+        XCTAssertEqual(status(), .reported)
+        a.note = "Sola annotazione"
+        XCTAssertEqual(status(), .reported)
+        b.orari = "11:00-12:00"
+        XCTAssertEqual(status(), .review)
+        a.reported = nil
+        XCTAssertEqual(status(), .review)
+    }
+
+    func testDirectMemoryOnlyChangesTheSelectedDayAndRestoresItWithUndo() throws {
+        let now = day(2026, 2, 28, 17)
+        let date = day(2026, 2, 12)
+        let exact = row("12/02/26", "12:00-13:00")
+        let other = [row("11/02/26"), row("11/02/26", "17:00-18:00")]
+        let a = Project(name: "Film", noteRows: other + [exact])
+        let b = Project(name: "Film", noteRows: [row("12/02/26", "19:00-20:00")])
+        let pm = install([a, b])
+        let before = pm.library
+        let r = MemoryRequest(from: date, to: date, minutes: 120, band: .morning, includeExisting: false)
+        let plan = MemoryPlan(r, index: pm.memoryIndex(for: a), now: now)
+        XCTAssertTrue(pm.recordMemory(plan, for: a, now: now))
+        XCTAssertEqual(pm.projects[0].noteRows.count, 3)
+        XCTAssertEqual(pm.projects[0].noteRows.last?.displayedTimes, "≈ 08:00-10:00 12:00-13:00")
+        XCTAssertEqual(pm.projects[0].noteRows.last?.id, exact.id)
+        XCTAssertEqual(Array(pm.projects[0].noteRows.dropLast()), other)
+        XCTAssertEqual(pm.projects[1], b)
+        XCTAssertTrue(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
+        XCTAssertEqual(open().library, before)
+    }
+
+    func testStagedMemoryIncludesUnsavedTimesAndRoutesAcrossYearsInOneCommit() throws {
+        let now = day(2026, 1, 4)
+        let from = day(2025, 12, 31), to = day(2026, 1, 1)
+        let project = Project(name: "Teatro")
+        let past = sheet(project, 2025, 12, [row("31/12/25", "18:00-19:00")])
+        let pm = install([project], past: [past])
+        let original = pm.library
+        let manual = row("1/1/26", "08:00-09:00")
+        let request = MemoryRequest(from: from, to: to, minutes: 240, band: .morning)
+        let draftIndex = pm.memoryIndex(for: project, draftRows: [manual])
+        let plan = MemoryPlan(request, index: draftIndex, now: now)
+        XCTAssertEqual(plan.existing, 120)
+        XCTAssertEqual(plan.added, 120)
+        XCTAssertEqual(plan.inserted.map(\.token), ["08:00-09:00", "07:00-08:00"])
+        XCTAssertThrowsError(try pm.checkMemory(plan, for: project, draftRows: [], allowOverlap: false, now: now))
+        try pm.checkMemory(plan, for: project, draftRows: [manual], allowOverlap: false, now: now)
+        let inserted = plan.inserted.map(\.newRow)
+        let draft = [manual] + inserted
+        let staged = Dictionary(uniqueKeysWithValues: inserted.map { ($0.id, $0.date!) })
+        XCTAssertNotNil(pm.library.proposedMoves(draft, from: project, now: now).first)
+        XCTAssertTrue(pm.library.proposedMoves(draft, from: project, staged: staged, now: now).isEmpty)
+        XCTAssertEqual(pm.memoryIndex(for: project, draftRows: draft).minutes(to), 120)
+        XCTAssertEqual(pm.library, original)
+        XCTAssertEqual(open().library, original)
+        XCTAssertTrue(pm.saveRows(draft, for: project, staged: staged, now: now))
+        let reopened = open()
+        XCTAssertEqual(reopened.backupProjects.count, 1)
+        XCTAssertEqual(reopened.backupProjects[0].id, past.id)
+        XCTAssertEqual(reopened.backupProjects[0].noteRows.map(\.displayedTimes), ["≈ 08:00-09:00 18:00-19:00"])
+        XCTAssertEqual(reopened.projects[0].noteRows.map(\.displayedTimes), ["≈ 07:00-08:00 08:00-09:00"])
+        XCTAssertEqual(ProjectHistory(project, in: reopened.library).totals, [2025: 120, 2026: 120])
+    }
+
+    func testTimerJumpTargetsTheActualHiddenNoteWithoutChangingFiltersOrStoppingAnything() throws {
+        let hidden = ProjectLabel(title: "Privato", color: "#222222")
+        let current = Project(name: "Quaderno", noteRows: [row("04/12/26", "11:00-")])
+        let targetRow = row("04/12/25", "15:00-")
+        let archived = Project(name: "Quaderno", noteRows: [targetRow], labelID: hidden.id,
+                               archiveYear: 2025, archiveMonth: 12, seriesID: UUID())
+        let other = sheet(current, 2024, 10, [row("01/10/24")])
+        let pm = install([current], past: [other, archived], labels: [hidden])
+        pm.setPreference(\.hiddenBackupLabelIDs, [hidden.id])
+        pm.setPreference(\.selectedBackupYears, [2024])
+        pm.setPreference(\.pastMonthsVisible, false)
+        let before = pm.library
+        let now = day(2026, 12, 4, 20)
+        let target = try XCTUnwrap(pm.activeTimers(now: now).last)
+        XCTAssertEqual(target.rowID, targetRow.id)
+        XCTAssertTrue(pm.showTimerOnHome(target.id, now: now))
+        XCTAssertEqual(pm.currentID, archived.id)
+        let first = try XCTUnwrap(pm.timerFocus)
+        XCTAssertEqual(first.rowID, targetRow.id)
+        XCTAssertEqual(first.projectID, archived.id)
+        XCTAssertEqual(pm.library, before)
+        XCTAssertTrue(pm.navigationProjects(backup: true).isEmpty)
+        XCTAssertEqual(pm.activeTimers(now: now).count, 2)
+        XCTAssertTrue(pm.showTimerOnHome(target.id, now: now))
+        XCTAssertNotEqual(pm.timerFocus?.token, first.token)
+        pm.returnToCurrent()
+        XCTAssertNil(pm.timerFocus)
+        XCTAssertTrue(pm.stopTimer(target.id, now: now, confirmLong: true))
+        XCTAssertFalse(pm.showTimerOnHome(target.id, now: now))
+        XCTAssertEqual(pm.currentID, current.id)
+        XCTAssertEqual(pm.activeTimers(now: now).count, 1)
+    }
+
+    func testNamesakeArchivesHaveAnExplicitReviewAfterRenameButNoAutomaticLink() throws {
+        let label = ProjectLabel(title: "Lavoro", color: "#012345")
+        let current = Project(name: "Film Auroa", labelID: label.id)
+        let first = Project(name: "Errori", noteRows: [row("3/9/26")], labelID: label.id)
+        let second = Project(name: "Da correggere", noteRows: [row("5/10/26")], labelID: label.id)
+        let unrelated = Project(name: "Film Aurora", noteRows: [row("6/09/26")])
+        let pm = install([current], past: [first, second, unrelated], labels: [label])
+        let now = day(2026, 12, 8)
+        let created = MergeChoice(sources: [first.id, second.id], name: "Film Aurora")
+        XCTAssertTrue(pm.unite(created, comparedTo: pm.library, now: now))
+        XCTAssertNil(pm.library.suggestedMerge(for: current))
+        XCTAssertTrue(pm.library.hasNamesake(" film aurora ", label: label.id, excluding: current.id))
+        XCTAssertFalse(pm.library.hasNamesake("Film Auroa", label: label.id, excluding: current.id))
+        XCTAssertTrue(pm.update(current) { $0.name = "Film Aurora" })
+        let renamed = try XCTUnwrap(pm.currentProject)
+        let before = pm.library
+        XCTAssertTrue(ProjectHistory(renamed, in: before).pages.isEmpty)
+        let choice = try XCTUnwrap(before.suggestedMerge(for: renamed))
+        XCTAssertEqual(choice.target, current.id)
+        XCTAssertEqual(choice.sources.count, 2)
+        XCTAssertFalse(choice.sources.contains(unrelated.id))
+        XCTAssertTrue(MergeReview(choice, in: before, now: now).ready)
+        XCTAssertEqual(open().library, before)
+        XCTAssertTrue(pm.unite(choice, comparedTo: before, now: now))
+        XCTAssertNil(pm.library.suggestedMerge(for: renamed))
+        XCTAssertEqual(ProjectHistory(renamed, in: open().library).pages.map(\.id.id), [202609, 202610])
+        XCTAssertEqual(pm.library.item(unrelated.id), before.item(unrelated.id))
+        XCTAssertTrue(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
+        XCTAssertEqual(open().library, before)
+    }
+
+    func testArchiveSuggestionExcludesOtherActiveProjectsAndChecksConflicts() throws {
+        let a = Project(name: "Aurora", noteRows: [row("12/11/26")])
+        let b = Project(name: "Aurora")
+        let linkedToB = sheet(b, 2026, 10, [row("6/10/26")])
+        let old = Project(name: "Aurora Novembre 26", noteRows: [row("12/11/26")])
+        let other = Project(name: "Aurora 2", noteRows: [row("7/10/26")])
+        let pm = install([a, b], past: [linkedToB, old, other])
+        let choice = try XCTUnwrap(pm.library.suggestedMerge(for: a))
+        XCTAssertEqual(choice.sources, [old.id])
+        XCTAssertTrue(pm.library.hasNamesake("aurora", label: nil, excluding: b.id))
+        let review = MergeReview(choice, in: pm.library, now: day(2026, 11, 20))
+        XCTAssertFalse(review.ready)
+        XCTAssertEqual(review.months.first?.conflictIDs.count, 1)
+        XCTAssertEqual(ProjectHistory(old, in: pm.library).pages.first?.presentation.projectName, "Aurora")
+        XCTAssertEqual(open().projects, [a, b])
+    }
+
+    func testMonthlyTitlesPreferenceRoundTripsWithoutChangingNamesFiltersOrOldBackups() throws {
+        let p = Project(name: "Teatro")
+        let old = sheet(p, 2025, 9, [row("3/9/25")])
+        let pm = install([p], past: [old])
+        XCTAssertNil(pm.preferences.fullMonthTitles)
+        let before = try JSONEncoder().encode(pm.library)
+        XCTAssertFalse(String(decoding: before, as: UTF8.self).contains("fullMonthTitles"))
+        XCTAssertNil(try JSONDecoder().decode(ProjectLibrary.self, from: before).preferences.fullMonthTitles)
+        pm.setPreference(\.fullMonthTitles, true)
+        XCTAssertEqual(open().preferences.fullMonthTitles, true)
+        XCTAssertEqual(try ProjectLibrary.importFile(pm.getExportURL(directory: root)), pm.library)
+        XCTAssertEqual(pm.displayedBackupProjects(), [old])
+        XCTAssertEqual(old.displayName, "Teatro - Settembre 2025")
+        XCTAssertEqual(old.period?.abbreviated, "Set 25")
+        XCTAssertEqual(old.period?.numeric, "09/25")
+        XCTAssertTrue(old.matches("Settembre 2025"))
+        pm.setPreference(\.fullMonthTitles, false)
+        XCTAssertEqual(open().preferences.fullMonthTitles, false)
+        XCTAssertEqual(pm.displayedBackupProjects(), [old])
+    }
+
+    func testTwoOpenTimersConsolidateOnlyAfterEachStopAndKeepIndependentActions() throws {
+        let now = day(2026, 3, 5, 16)
+        var a = row("5/3/26", "11:00-")
+        a.timerStartedAt = day(2026, 3, 5, 11).addingTimeInterval(31)
+        let b = row("5/3/26", "13:00-")
+        var estimate = row("05/03/2026", "08:00-09:00")
+        estimate.recalled = true
+        let p = Project(name: "Set", noteRows: [a, b])
+        let pm = install([p])
+        let original = pm.activeTimers(now: now)
+        XCTAssertEqual(original.count, 2)
+        XCTAssertTrue(pm.saveRows([a, b, estimate], for: p, now: now))
+        XCTAssertEqual(pm.activeTimers(now: now), original)
+        XCTAssertTrue(pm.stopTimer(original[0].id, now: now))
+        XCTAssertFalse(pm.stopTimer(original[0].id, now: now))
+        XCTAssertEqual(open().activeTimers(now: now), [original[1]])
+        XCTAssertTrue(pm.stopTimer(original[1].id, now: now))
+        XCTAssertEqual(open().projects[0].noteRows.map(\.displayedTimes), ["≈ 08:00-09:00 11:00-16:00 13:00-16:00"])
+        XCTAssertTrue(pm.activeTimers(now: now).isEmpty)
+        XCTAssertEqual(pm.currentProject?.totalProjectMinutes, 540)
+        XCTAssertTrue(pm.tapTimer(now: now))
+        XCTAssertTrue(pm.tapTimer(now: now.addingTimeInterval(600)))
+        XCTAssertEqual(open().projects[0].noteRows.map(\.displayedTimes), ["≈ 08:00-09:00 11:00-16:00 13:00-16:00 16:00-16:10"])
+    }
+
+    func testStagedSaveFailureAndConcurrentChangesCannotCommitPartOfTheDraft() throws {
+        let p = Project(name: "Set", noteRows: [row("04/11/26", "10:00-")])
+        let pm = install([p])
+        let now = day(2026, 11, 4, 12)
+        let request = MemoryRequest(from: day(2026, 10, 31), to: day(2026, 11, 1),
+                                    minutes: 240, band: .evening)
+        let plan = MemoryPlan(request, index: pm.memoryIndex(for: p), now: now)
+        let added = plan.inserted.map(\.newRow)
+        let dates = Dictionary(uniqueKeysWithValues: added.map { ($0.id, $0.date!) })
+        XCTAssertEqual(added.count, 2)
+        try pm.checkMemory(plan, for: p, draftRows: p.noteRows, allowOverlap: false, now: now)
+        XCTAssertTrue(pm.stopTimer(try XCTUnwrap(pm.activeTimers(now: now).first?.id), now: now))
+        let afterStop = pm.library
+        XCTAssertThrowsError(try pm.checkMemory(plan, for: p, draftRows: p.noteRows, allowOverlap: false, now: now))
+        XCTAssertFalse(pm.saveRows(p.noteRows + added, for: p, staged: dates, now: now))
+        XCTAssertEqual(pm.library, afterStop)
+        XCTAssertTrue(pm.backupProjects.isEmpty)
+        let latest = try XCTUnwrap(pm.currentProject)
+        try blockCommit()
+        XCTAssertFalse(pm.saveRows(latest.noteRows + added, for: latest, staged: dates, now: now))
+        XCTAssertEqual(pm.library, afterStop)
+        XCTAssertEqual(open().library, afterStop)
+    }
+
+    func testChangingStagedDateStillAsksWhetherToTransfer() throws {
+        let p = Project(name: "Viaggio")
+        let pm = install([p])
+        let now = day(2026, 12, 12)
+        var estimate = row("10/10/26", "08:00-09:00")
+        estimate.recalled = true
+        let original = [estimate.id: day(2026, 10, 10)]
+        XCTAssertTrue(pm.library.proposedMoves([estimate], from: p, staged: original, now: now).isEmpty)
+        estimate.giorno = "11/11/26"
+        let moves = pm.library.proposedMoves([estimate], from: p, staged: original, now: now)
+        XCTAssertEqual(moves.map(\.destination), ["Viaggio - Novembre 2026"])
+        XCTAssertTrue(pm.saveRows([estimate], for: p, moves: [estimate.id: false], staged: original, now: now))
+        XCTAssertEqual(open().currentProject?.noteRows.first?.keepInPlace, true)
+        XCTAssertTrue(pm.backupProjects.isEmpty)
+    }
+
+    func testMixedIdenticalIntervalsRemainDistinctOnEditReopenAndNewReport() throws {
+        let exact = row("22/02/26")
+        var estimate = row("22/02/26")
+        estimate.recalled = true
+        let p = Project(name: "Omonimi", noteRows: [exact])
+        let pm = install([p])
+        let now = day(2026, 2, 22, 16)
+        XCTAssertTrue(pm.setReported(ReportRow.collect(current: pm.projects, past: []), reported: true))
+        let marked = try XCTUnwrap(pm.currentProject)
+        XCTAssertTrue(pm.saveRows(marked.noteRows + [estimate], for: marked, now: now))
+        let merged = try XCTUnwrap(open().currentProject)
+        let items = ReportRow.collect(current: [merged], past: [])
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items.first?.status, .review)
+        XCTAssertEqual(items.first?.minutes, 120)
+        XCTAssertEqual(items.first?.row.displayedTimes, "09:00-10:00 ≈ 09:00-10:00")
+        var changed = merged.noteRows[0]
+        changed.orari = "08:30-09:00 09:00-10:00"
+        XCTAssertEqual(changed.displayedTimes, "08:30-09:00 ≈ 09:00-10:00")
+        XCTAssertTrue(pm.setReported(items, reported: true))
+        XCTAssertEqual(ReportRow.collect(current: open().projects, past: []).first?.status, .reported)
+    }
+
+    func testOldTitlesUseAnAbbreviationOnlyWhenTheMonthWasPartOfTheName() {
+        let legacy = Project(name: "Film - Settembre 2025")
+        XCTAssertEqual(legacy.archiveSortName, "Film")
+        XCTAssertEqual(legacy.titleMonth?.id, 202509)
+        let onlyDates = Project(name: "Film", noteRows: [row("10/02/25")])
+        XCTAssertNil(onlyDates.titleMonth)
+        XCTAssertEqual(onlyDates.legacyPeriod?.id, 202502)
+        XCTAssertEqual(legacy.displayName, "Film - Settembre 2025")
+    }
+
+    func test490BackupGroupsOnlyAfterSaveAndPreservesLegacyEstimatesAndReport() throws {
+        let projectID = UUID(), labelID = UUID(), oldID = UUID()
+        let raw = """
+        {"projects":[{"id":"\(projectID)","name":"Audio","labelID":"\(labelID)","noteRows":[
+          {"id":"\(UUID())","giorno":"3/12/26","orari":"16:00-17:00","note":"Consegna",
+           "reported":{"day":20261203,"times":[960,1020]}},
+          {"id":"\(UUID())","giorno":"Giovedì 03/12/26","orari":"12:00-12:15 08:00-09:00","note":"Mix",
+           "recalled":true,"reported":{"day":20261203,"times":[720,735,480,540]}}]}],
+         "backupProjects":[{"id":"\(oldID)","seriesID":"\(projectID)","name":"Audio","labelID":"\(labelID)",
+          "archiveYear":2026,"archiveMonth":11,"noteRows":[
+          {"id":"\(UUID())","giorno":"18/11/26","orari":"21:00-22:00","note":"","recalled":true}]}],
+         "labels":[{"id":"\(labelID)","title":"Lavoro","color":"#000000",
+          "weeklyGoalMinutes":2100,"monthlyGoalMinutes":7200}],"collapsedBackupLabelIDs":["\(labelID)"]}
+        """
+        let data = try JSONDecoder().decode(ProjectLibrary.self, from: Data(raw.utf8))
+        let pm = open()
+        XCTAssertTrue(pm.importLibrary(data))
+        let before = open()
+        let note = try XCTUnwrap(before.currentProject)
+        XCTAssertEqual(before.library, data)
+        XCTAssertEqual(note.noteRows.count, 2)
+        XCTAssertNil(before.preferences.fullMonthTitles)
+        XCTAssertEqual(before.preferences.collapsedBackupLabelIDs, [labelID])
+        XCTAssertTrue(before.saveRows(note.noteRows, for: note, now: day(2026, 12, 4)))
+        let after = open()
+        let result = try XCTUnwrap(after.currentProject)
+        XCTAssertEqual(result.noteRows.map(\.displayedTimes), ["≈ 08:00-09:00 ≈ 12:00-12:15 16:00-17:00"])
+        XCTAssertEqual(result.noteRows.first?.note, "Consegna\nMix")
+        XCTAssertEqual(ReportRow.collect(current: [result], past: []).map(\.status), [.reported])
+        XCTAssertEqual(after.backupProjects, data.backupProjects)
+        XCTAssertEqual(after.labels, data.labels)
+        XCTAssertEqual(ProjectHistory(result, in: after.library).totals, [2026: 195])
+        XCTAssertEqual(try ProjectLibrary.importFile(after.getExportURL(directory: root)), after.library)
+    }
+
+    func testSameDayOrderIsStableAndConservesEveryIntervalAcrossPermutations() {
+        let raw = ["16:00-17:00", "08:00-09:30", "08:00-09:30", "10:00-10:75", "23:00-25:29"]
+        for offset in raw.indices {
+            let order = Array(raw.indices.dropFirst(offset)) + Array(raw.indices.prefix(offset))
+            for mask in 0..<(1 << raw.count) {
+                let rows = order.map { index -> NoteRow in
+                    var r = row("04/11/26", raw[index])
+                    if mask & (1 << index) != 0 { r.recalled = true }
+                    return r
+                }
+                let result = NoteDay.consolidated(rows)
+                let ordered = rows.sorted { $0.orari.prefix(5) < $1.orari.prefix(5) }
+                XCTAssertEqual(result.count, 1)
+                XCTAssertEqual(result.first?.displayedTimes, ordered.map(\.displayedTimes).joined(separator: " "))
+                XCTAssertEqual(result.first?.totalMinutes, rows.map(\.totalMinutes).reduce(0, +))
+                XCTAssertEqual(NoteDay.consolidated(result), result)
+            }
+        }
     }
 
     func testGoalRoundingNeverPromisesAnUnreachedTarget() {

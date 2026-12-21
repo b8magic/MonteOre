@@ -66,17 +66,73 @@ extension UIColor {
 struct NoteRow: Identifiable, Codable, Equatable {
     var id = UUID()
     var giorno: String { didSet { if giorno != oldValue { timerStartedAt = nil; keepInPlace = nil } } }
-    var orari: String { didSet { if orari != oldValue { timerStartedAt = nil; recalled = nil } } }
+    var orari: String {
+        didSet {
+            guard orari != oldValue else { return }
+            timerStartedAt = nil
+            if recalled == true || recalledPositions != nil { remapEstimates(from: oldValue) }
+        }
+    }
     var note: String = ""
     // I secondi distinguono due partenze nello stesso minuto. Il registro resta in HH:mm.
     var timerStartedAt: Date?
     var reported: ReportStamp?
     // Attributi separati dal testo: anche i vecchi lettori possono sommare gli orari.
     var recalled: Bool?
+    // Il vecchio flag indica una riga interamente ricostruita. Solo le righe miste
+    // hanno bisogno delle posizioni dei singoli intervalli, a partire da zero.
+    private(set) var recalledPositions: Set<Int>?
     var keepInPlace: Bool?
-    var displayedTimes: String { (recalled == true ? "≈ " : "") + orari }
+    var displayedTimes: String {
+        guard recalled == true || recalledPositions != nil else { return orari }
+        return orari.split(whereSeparator: \.isWhitespace).enumerated().map {
+            displayToken($0.element, at: $0.offset)
+        }.joined(separator: " ")
+    }
 
-    enum CodingKeys: String, CodingKey { case id, giorno, orari, note, timerStartedAt, reported, recalled, keepInPlace }
+    func isRecalled(at position: Int) -> Bool {
+        recalled == true || recalledPositions?.contains(position) == true
+    }
+
+    func displayToken(_ token: Substring, at position: Int) -> String {
+        (isRecalled(at: position) ? "≈ " : "") + String(token)
+    }
+
+    fileprivate mutating func setEstimates(_ indices: Set<Int>, count: Int) {
+        let all = count > 0 && indices.count == count
+        recalled = all ? true : nil
+        recalledPositions = all || indices.isEmpty ? nil : indices
+    }
+
+    // Modificare un orario a mano rende preciso solo quello. Tiene conto anche
+    // di inserimenti, riordini e ripetizioni dello stesso identico intervallo.
+    private mutating func remapEstimates(from previous: String) {
+        let before = previous.split(whereSeparator: \.isWhitespace)
+        let after = orari.split(whereSeparator: \.isWhitespace)
+        var estimated = Set<Int>()
+        var first = 0, oldEnd = before.count, newEnd = after.count
+        while first < min(oldEnd, newEnd), before[first] == after[first] {
+            if isRecalled(at: first) { estimated.insert(first) }
+            first += 1
+        }
+        while oldEnd > first, newEnd > first, before[oldEnd - 1] == after[newEnd - 1] {
+            oldEnd -= 1
+            newEnd -= 1
+            if isRecalled(at: oldEnd) { estimated.insert(newEnd) }
+        }
+        var occurrences: [Substring: [Int]] = [:]
+        for i in (first..<oldEnd).reversed() { occurrences[before[i], default: []].append(i) }
+        for i in first..<newEnd {
+            if let original = occurrences[after[i]]?.popLast(), isRecalled(at: original) {
+                estimated.insert(i)
+            }
+        }
+        setEstimates(estimated, count: after.count)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, giorno, orari, note, timerStartedAt, reported, recalled, recalledPositions, keepInPlace
+    }
 
     init(giorno: String, orari: String, note: String = "") {
         self.giorno = giorno; self.orari = orari; self.note = note
@@ -90,6 +146,7 @@ struct NoteRow: Identifiable, Codable, Equatable {
         timerStartedAt = try c.decodeIfPresent(Date.self, forKey: .timerStartedAt)
         reported = try c.decodeIfPresent(ReportStamp.self, forKey: .reported)
         recalled = try c.decodeIfPresent(Bool.self, forKey: .recalled)
+        recalledPositions = try c.decodeIfPresent(Set<Int>.self, forKey: .recalledPositions)
         keepInPlace = try c.decodeIfPresent(Bool.self, forKey: .keepInPlace)
     }
 
@@ -263,6 +320,60 @@ extension NoteRow {
     }
 }
 
+extension NoteDay {
+    // Solo nella nota che si sta salvando. Non normalizzare mai il registro
+    // all'apertura, durante un'importazione o mentre si sta ancora scrivendo.
+    static func consolidated(_ rows: [NoteRow], on days: Set<Date>? = nil) -> [NoteRow] {
+        var groups: [Date: [Int]] = [:]
+        for (i, row) in rows.enumerated() {
+            guard let date = row.date, days?.contains(date) != false else { continue }
+            groups[date, default: []].append(i)
+        }
+        var result = rows, absorbed = Set<Int>()
+        for (date, indices) in groups {
+            var eligible: [Int] = []
+            var intervals: [(start: Int, text: Substring, estimate: Bool)] = []
+            var allReported = true
+            var previous: ReportStamp?
+            for i in indices {
+                let row = rows[i]
+                let tokens = row.orari.split(whereSeparator: \.isWhitespace)
+                let segments = row.segments
+                // Un timer deve conservare riga e posizione fino allo stop.
+                // Un token incompleto resta intatto e correggibile separatamente.
+                guard segments.count == tokens.count,
+                      segments.allSatisfy({ ($0.end ?? -1) >= $0.start }) else { continue }
+                eligible.append(i)
+                for s in segments {
+                    intervals.append((s.start, tokens[s.position], row.isRecalled(at: s.position)))
+                }
+                if !segments.isEmpty {
+                    previous = previous ?? row.reported
+                    if row.reported != ReportStamp(day: date, segments: segments) { allReported = false }
+                }
+            }
+            guard let first = eligible.first else { continue }
+            let ordered = intervals.sorted { $0.start < $1.start }
+            if eligible.count == 1, intervals.elementsEqual(ordered, by: { $0.start == $1.start }) { continue }
+            var merged = rows[first]
+            merged.orari = ordered.map(\.text).joined(separator: " ")
+            merged.setEstimates(Set(ordered.indices.filter { ordered[$0].estimate }), count: ordered.count)
+            merged.note = eligible.map { rows[$0].note }.filter { !$0.isEmpty }.joined(separator: "\n")
+            if eligible.contains(where: { rows[$0].keepInPlace == true }) { merged.keepInPlace = true }
+            if let previous {
+                // Il Rendiconto spunta l'intera giornata. Mai dare per trascritte
+                // ore nuove solo perché una delle righe di origine era spuntata.
+                let current = ReportStamp(day: date, segments: merged.segments)
+                if allReported { merged.reported = current }
+                else if eligible.count > 1 { merged.reported = previous.requiringReview() }
+            }
+            result[first] = merged
+            absorbed.formUnion(eligible.dropFirst())
+        }
+        return absorbed.isEmpty ? result : result.indices.compactMap { absorbed.contains($0) ? nil : result[$0] }
+    }
+}
+
 struct NoteMonth: Hashable, Comparable, Identifiable {
     let year: Int
     let month: Int
@@ -286,6 +397,8 @@ struct NoteMonth: Hashable, Comparable, Identifiable {
     var label: String { Self.names[month - 1] }
     var title: String { "\(label) \(year)" }
     var short: String { label + String(format: " %02d", year % 100) }
+    var abbreviated: String { String(label.prefix(3)) + String(format: " %02d", year % 100) }
+    var numeric: String { String(format: "%02d/%02d", month, year % 100) }
 }
 
 struct Project: Identifiable, Codable, Equatable {
@@ -343,6 +456,13 @@ struct Project: Identifiable, Codable, Equatable {
             if !base.isEmpty { return base }
         }
         return projectName
+    }
+
+    // Non aggiungere un mese dedotto dalle righe a un vecchio titolo che
+    // non lo conteneva: l'abbreviazione è solo una scelta di presentazione.
+    var titleMonth: NoteMonth? {
+        if let period { return period }
+        return archiveSortName == projectName ? nil : legacyPeriod
     }
 
     var totalProjectMinutes: Int {
@@ -436,7 +556,7 @@ struct WorkInterval: Identifiable, Equatable {
     init(project: Project, row: NoteRow, day: Date, segment: TimeSegment) {
         projectID = project.id
         familyID = project.familyID
-        recalled = row.recalled == true
+        recalled = row.isRecalled(at: segment.position)
         projectName = project.projectName
         labelID = project.labelID
         rowID = row.id
@@ -561,7 +681,7 @@ private extension Project {
             let row = noteRows[i]
             let tokens = row.orari.split(whereSeparator: \.isWhitespace)
             let segments = row.segments
-            if row.recalled != true, segments.count == tokens.count, segments.allSatisfy({ $0.end != nil }) {
+            if segments.count == tokens.count, segments.allSatisfy({ $0.end != nil }) {
                 if let next = segments.first(where: { $0.start >= gap.end }) {
                     noteRows[i].orari.insert(contentsOf: token + " ", at: tokens[next.position].startIndex)
                 } else {
@@ -875,6 +995,13 @@ struct HourStats {
 struct ReportStamp: Codable, Equatable {
     let day: Int
     let times: [Int]
+    private var partial: Bool?
+
+    func requiringReview() -> ReportStamp {
+        var stamp = self
+        stamp.partial = true
+        return stamp
+    }
 
     init(day: Date, segments: [TimeSegment]) {
         let c = NoteDay.calendar.dateComponents([.year, .month, .day], from: day)
@@ -993,6 +1120,7 @@ struct ProjectPreferences: Codable, Equatable {
     var showLocks: Bool?
     var allowCollapsing: Bool?
     var automaticPastOrder: Bool?
+    var fullMonthTitles: Bool?
     var locksVisible: Bool { showLocks ?? true }
     var groupsCanCollapse: Bool { allowCollapsing ?? true }
     var sortsPast: Bool { automaticPastOrder ?? true }
@@ -1049,7 +1177,7 @@ struct ProjectLibrary: Codable, Equatable {
         case pastMonthsVisible, selectedBackupYears, visibleBackupLabelIDs, visibleCurrentLabelIDs
         case hiddenBackupLabelIDs, hiddenCurrentLabelIDs
         case collapsedCurrentLabelIDs, collapsedBackupLabelIDs, cycleIncludesCollapsedLabels
-        case lockScreenTimers, reportProjectIDs, showLocks, allowCollapsing, automaticPastOrder
+        case lockScreenTimers, reportProjectIDs, showLocks, allowCollapsing, automaticPastOrder, fullMonthTitles
     }
 
     init(from decoder: Decoder) throws {
@@ -1076,6 +1204,7 @@ struct ProjectLibrary: Codable, Equatable {
         preferences.showLocks = try c.decodeIfPresent(Bool.self, forKey: .showLocks)
         preferences.allowCollapsing = try c.decodeIfPresent(Bool.self, forKey: .allowCollapsing)
         preferences.automaticPastOrder = try c.decodeIfPresent(Bool.self, forKey: .automaticPastOrder)
+        preferences.fullMonthTitles = try c.decodeIfPresent(Bool.self, forKey: .fullMonthTitles)
         try prepareForImport()
     }
 
@@ -1444,6 +1573,32 @@ extension ProjectLibrary {
         allProjects.contains { $0.id != project.id && $0.familyID == project.familyID }
     }
 
+    private func sharesName(_ project: Project, with name: String, label: UUID?, excluding family: UUID?) -> Bool {
+        guard project.labelID == label, project.familyID != family else { return false }
+        let candidate = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return false }
+        if project.projectName.localizedCaseInsensitiveCompare(candidate) == .orderedSame { return true }
+        return project.period == nil && !projects.contains(where: { $0.id == project.id }) &&
+            project.archiveSortName.localizedCaseInsensitiveCompare(candidate) == .orderedSame
+    }
+
+    func hasNamesake(_ name: String, label: UUID?, excluding family: UUID? = nil) -> Bool {
+        allProjects.contains { sharesName($0, with: name, label: label, excluding: family) }
+    }
+
+    // Il nome serve solo per suggerire un'anteprima. Non associare automaticamente
+    // archivi di un altro progetto ancora presente in Home o di un'altra etichetta.
+    func suggestedMerge(for project: Project) -> MergeChoice? {
+        let liveFamilies = Set(projects.map(\.familyID))
+        guard liveFamilies.contains(project.familyID) else { return nil }
+        let candidates = backupProjects.filter {
+            !liveFamilies.contains($0.familyID) && !$0.noteRows.isEmpty &&
+            sharesName($0, with: project.projectName, label: project.labelID, excluding: project.familyID)
+        }
+        guard !candidates.isEmpty else { return nil }
+        return MergeChoice(sources: Set(candidates.map(\.id)), target: project.familyID)
+    }
+
     var orderedArchives: [Project] {
         guard preferences.sortsPast else { return backupProjects }
         // Calcola le chiavi una volta, non dentro ogni confronto. L'ordine fisico
@@ -1513,7 +1668,8 @@ extension ProjectLibrary {
         return sheet.id
     }
 
-    mutating func append(_ rows: [NoteRow], to id: UUID, following source: UUID? = nil) throws {
+    mutating func append(_ rows: [NoteRow], to id: UUID, following source: UUID? = nil,
+                         consolidate: Bool = true) throws {
         guard !rows.isEmpty else { return }
         try update(id) { project in
             var existing = Set(project.noteRows.map(\.id))
@@ -1521,6 +1677,9 @@ extension ProjectLibrary {
                 // In vecchi backup la stessa chiave può comparire in due file distinti.
                 if !existing.insert(row.id).inserted { row.id = UUID() }
                 project.noteRows.append(row)
+            }
+            if consolidate {
+                project.noteRows = NoteDay.consolidated(project.noteRows, on: Set(rows.compactMap(\.date)))
             }
             project.noteRows = NoteDay.sorted(project.noteRows)
         }
@@ -1546,12 +1705,13 @@ extension ProjectLibrary {
         }
     }
 
-    func proposedMoves(_ rows: [NoteRow], from project: Project, now: Date) -> [MonthMove] {
+    func proposedMoves(_ rows: [NoteRow], from project: Project, staged: [UUID: Date] = [:],
+                       now: Date) -> [MonthMove] {
         let original = Dictionary(uniqueKeysWithValues: project.noteRows.map { ($0.id, $0) })
         let current = projects.contains { $0.id == project.id }
         let period = month(of: project, now: now)
         return rows.compactMap { row in
-            guard let date = row.date, original[row.id]?.date != date else { return nil }
+            guard let date = row.date, original[row.id]?.date != date, staged[row.id] != date else { return nil }
             let target = NoteMonth(date)
             guard target != period, let previous = period ?? original[row.id]?.date.map(NoteMonth.init),
                   target != previous else { return nil }
@@ -1599,6 +1759,11 @@ struct ProjectHistory {
             var seen = Set<UUID>(), ids = Set<UUID>()
             let sources = entries.compactMap { seen.insert($0.0.id).inserted ? $0.0 : nil }
             var display = sources.first ?? project
+            // Il titolo storico ha sempre il mese della pagina, non il suffisso
+            // della prima nota legacy da cui provengono le righe.
+            if library.backupProjects.contains(where: { $0.id == display.id }) {
+                display.projectName = display.archiveSortName
+            }
             display.noteRows = NoteDay.sorted(entries.map { _, original in
                 var row = original
                 if !ids.insert(row.id).inserted { row.id = UUID() }
@@ -1964,22 +2129,40 @@ struct MemoryPlan: Equatable {
 }
 
 extension ProjectManager {
-    func memoryIndex(for project: Project) -> MemoryIndex {
-        MemoryIndex(projects: library.allProjects, family: project.familyID, revision: timeRevision)
+    func memoryProjects(for project: Project, draftRows: [NoteRow]?) -> [Project] {
+        var projects = library.allProjects
+        if let draftRows, let i = projects.firstIndex(where: { $0.id == project.id }) {
+            projects[i].noteRows = draftRows
+        }
+        return projects
+    }
+
+    func memoryIndex(for project: Project, draftRows: [NoteRow]? = nil) -> MemoryIndex {
+        MemoryIndex(projects: memoryProjects(for: project, draftRows: draftRows),
+                    family: project.familyID, revision: timeRevision)
+    }
+
+    // L'anteprima nell'editor comprende anche le righe non ancora salvate.
+    // La convalida è la stessa del salvataggio diretto, ma non scrive sul disco.
+    func checkMemory(_ plan: MemoryPlan, for source: Project, draftRows: [NoteRow]? = nil,
+                     allowOverlap: Bool, now: Date) throws {
+        guard let original = library.item(source.id), original.familyID == plan.family,
+              original.projectName == source.projectName, plan.revision == timeRevision,
+              draftRows == nil || original.noteRows == source.noteRows else {
+            throw StoreError("Il registro è cambiato. Ricontrolla l'anteprima.")
+        }
+        let fresh = MemoryPlan(plan.request, index: memoryIndex(for: original, draftRows: draftRows), now: now)
+        if let error = fresh.error { throw StoreError(error) }
+        guard fresh == plan, plan.added > 0 else { throw StoreError("Gli orari sono cambiati. Ricontrolla l'anteprima.") }
+        guard plan.overlap == 0 || allowOverlap else { throw StoreError("Conferma gli orari sovrapposti.") }
     }
 
     @discardableResult
     func recordMemory(_ plan: MemoryPlan, for source: Project, allowOverlap: Bool = false,
                       now: Date = Date()) -> Bool {
         batch("Inserimento a memoria") { data in
-            guard let original = data.item(source.id), original.familyID == plan.family,
-                  original.projectName == source.projectName, plan.revision == timeRevision else {
-                throw StoreError("Il registro è cambiato. Ricontrolla l'anteprima.")
-            }
-            let fresh = MemoryPlan(plan.request, index: memoryIndex(for: original), now: now)
-            if let error = fresh.error { throw StoreError(error) }
-            guard fresh == plan, plan.added > 0 else { throw StoreError("Gli orari sono cambiati. Ricontrolla l'anteprima.") }
-            guard plan.overlap == 0 || allowOverlap else { throw StoreError("Conferma gli orari sovrapposti.") }
+            try checkMemory(plan, for: source, allowOverlap: allowOverlap, now: now)
+            guard let original = data.item(source.id) else { throw StoreError("Progetto non disponibile.") }
             let groups = Dictionary(grouping: plan.inserted) { NoteMonth($0.date) }
             let entry = groups.keys.contains(where: { $0 != data.month(of: original, now: now) })
                 ? data.seriesSource(original) : original
@@ -2165,7 +2348,9 @@ extension ProjectManager {
                     row.keepInPlace = nil
                     return row
                 }
-                try data.append(rows, to: dest)
+                // La riunione manuale deve mantenere esattamente le righe controllate
+                // nell'anteprima, inclusi eventuali doppioni da verificare.
+                try data.append(rows, to: dest, consolidate: false)
                 if section.chosen.contains(where: { data.preferences.reportProjectIDs?.contains($0.source.id) == true }) {
                     data.preferences.reportProjectIDs?.insert(dest)
                 }
@@ -2177,6 +2362,12 @@ extension ProjectManager {
 // MARK: - Gestione progetti
 
 final class ProjectManager: ObservableObject {
+    struct TimerFocus: Equatable {
+        let token = UUID()
+        let projectID: UUID
+        let rowID: UUID
+    }
+
     @Published private(set) var library = ProjectLibrary() {
         didSet {
             if oldValue.projects != projects || oldValue.backupProjects != backupProjects {
@@ -2189,6 +2380,7 @@ final class ProjectManager: ObservableObject {
     private(set) var timeRevision = UUID()
     var onLibraryChange: (() -> Void)?
     @Published private(set) var currentID: UUID?
+    @Published private(set) var timerFocus: TimerFocus?
     @Published private(set) var loadError: String?
     @Published var operationError: String?
     @Published private(set) var lastBatch: LibraryUndo?
@@ -2247,8 +2439,24 @@ final class ProjectManager: ObservableObject {
     func select(_ project: Project?) {
         if let project, !projects.contains(where: { $0.id == project.id }),
            !backupProjects.contains(where: { $0.id == project.id }) { return }
+        clearTimerFocus()
         currentID = project?.id
         defaults.set(currentID?.uuidString, forKey: "lastProjectId")
+    }
+
+    func clearTimerFocus() {
+        if timerFocus != nil { timerFocus = nil }
+    }
+
+    @discardableResult
+    func showTimerOnHome(_ id: String, now: Date = Date()) -> Bool {
+        guard let timer = activeTimers(now: now).first(where: { $0.id == id }),
+              let project = library.item(timer.projectID) else { return false }
+        // Navigazione esplicita, anche con etichetta nascosta o un filtro
+        // incompatibile. Non cambia né i filtri né l'elenco della freccia gialla.
+        select(project)
+        timerFocus = TimerFocus(projectID: project.id, rowID: timer.rowID)
+        return true
     }
 
     // Le modifiche avvengono su valori Swift indipendenti. La UI riceve la
@@ -2382,19 +2590,25 @@ final class ProjectManager: ObservableObject {
     }
 
     func saveRows(_ rows: [NoteRow], for original: Project,
-                  moves: [UUID: Bool] = [:], now: Date = Date()) -> Bool {
+                  moves: [UUID: Bool] = [:], staged: [UUID: Date] = [:], now: Date = Date()) -> Bool {
         commit { data in
             guard let source = data.item(original.id), source.familyID == original.familyID,
-                  Set(rows.map(\.id)).count == rows.count else {
+                  Set(rows.map(\.id)).count == rows.count,
+                  staged.keys.allSatisfy({ id in !original.noteRows.contains { $0.id == id } }) else {
                 throw StoreError("La nota non corrisponde più a quella aperta.")
             }
-            let proposed = Set(data.proposedMoves(rows, from: original, now: now).map(\.id))
+            let proposed = Set(data.proposedMoves(rows, from: original, staged: staged, now: now).map(\.id))
             guard moves.isEmpty || Set(moves.keys) == proposed else {
                 throw StoreError("La destinazione è cambiata. Controlla le date e riprova.")
             }
             var byMonth: [NoteMonth: [NoteRow]] = [:]
             var retained: [NoteRow] = []
+            let sourceMonth = data.month(of: original, now: now)
             for var row in rows where !row.isEmpty {
+                if let date = row.date, date == staged[row.id], NoteMonth(date) != sourceMonth {
+                    byMonth[NoteMonth(date), default: []].append(row)
+                    continue
+                }
                 if let move = moves[row.id], let date = row.date {
                     if move {
                         row.keepInPlace = nil
@@ -2414,7 +2628,7 @@ final class ProjectManager: ObservableObject {
                 guard item.noteRows == original.noteRows else {
                     throw StoreError("La nota è cambiata durante la modifica. Per non sovrascrivere i nuovi dati, riapri la nota e controlla le righe.")
                 }
-                item.noteRows = NoteDay.sorted(retained)
+                item.noteRows = NoteDay.sorted(NoteDay.consolidated(retained))
             }
             for (month, id) in targets {
                 try data.append(byMonth[month] ?? [], to: id, following: source.id)
@@ -2438,6 +2652,9 @@ final class ProjectManager: ObservableObject {
 
     func refreshTimerCandidates() {
         timerCandidates = WorkInterval.open(in: projects + backupProjects)
+        if let focus = timerFocus, !timerCandidates.contains(where: {
+            $0.projectID == focus.projectID && $0.rowID == focus.rowID
+        }) { clearTimerFocus() }
         timeRevision = UUID()
     }
 
@@ -2491,7 +2708,10 @@ final class ProjectManager: ObservableObject {
                   index.report(for: gap.day, now: now).entries.contains(where: { $0.gap == gap }) else {
                 throw StoreError("Questo intervallo non è più disponibile. Controlla la giornata.")
             }
-            try data.update(projectID) { $0.record(gap) }
+            try data.update(projectID) {
+                $0.record(gap)
+                $0.noteRows = NoteDay.consolidated($0.noteRows, on: [gap.day])
+            }
         }
     }
 
@@ -2521,6 +2741,7 @@ final class ProjectManager: ObservableObject {
                 if segment.position < tokens.count - 1 {
                     project.noteRows[index].timerStartedAt = row.timerStartedAt
                 }
+                project.noteRows = NoteDay.consolidated(project.noteRows, on: [day])
             }
         }
     }
@@ -2541,6 +2762,7 @@ final class ProjectManager: ObservableObject {
             if let i = running ?? current.noteRows.lastIndex(where: { $0.date == today && $0.recalled != true }) {
                 if current.noteRows[i].orari.hasSuffix("-") {
                     current.noteRows[i].orari += time
+                    current.noteRows = NoteDay.consolidated(current.noteRows, on: [today])
                 } else {
                     current.noteRows[i].orari += (current.noteRows[i].orari.isEmpty ? "" : " ") + time + "-"
                     current.noteRows[i].timerStartedAt = now
@@ -2873,6 +3095,13 @@ struct CombinedProjectEditSheet: View {
     @Environment(\.presentationMode) var presentationMode
     @State private var newName: String
     @State private var showDelete = false
+    @State private var nameInUse = false
+
+    private func rename() {
+        if projectManager.update(project, change: { $0.name = newName }) {
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
 
     init(project: Project, projectManager: ProjectManager) {
         self.project = project
@@ -2891,9 +3120,10 @@ struct CombinedProjectEditSheet: View {
                     .textFieldStyle(RoundedBorderTextFieldStyle())
                     .padding(.horizontal)
                 Button(action: {
-                    if projectManager.update(project, change: { $0.name = newName }) {
-                        presentationMode.wrappedValue.dismiss()
-                    }
+                    if newName != project.projectName,
+                       projectManager.library.hasNamesake(newName, label: project.labelID, excluding: project.familyID) {
+                        nameInUse = true
+                    } else { rename() }
                 }) {
                     Text("Conferma")
                         .font(.title2)
@@ -2904,6 +3134,12 @@ struct CombinedProjectEditSheet: View {
                         .cornerRadius(8)
                 }
                 .contentShape(Rectangle())
+                .alert("Esiste già un progetto con questo nome", isPresented: $nameInUse) {
+                    Button("Rinomina e tieni separati", action: rename)
+                    Button("Annulla", role: .cancel) {}
+                } message: {
+                    Text("Rinominare non unisce le Storie. Per collegare le mensilità passate, usa «Riunisci progetti» e scegli come destinazione il progetto già esistente.")
+                }
             }
 
             Divider()
@@ -2955,6 +3191,38 @@ struct ProjectEditToggleButton: View {
     }
 }
 
+// Il mese rimane separato dal nome memorizzato. Se la riga è stretta,
+// si accorcia prima la data, mai il nome usato nella ricerca o nei backup.
+private struct MonthlyTitle: View {
+    let name: String
+    let month: NoteMonth
+    let full: Bool
+
+    var body: some View {
+        let title = name + " - " + month.title
+        if full {
+            Text(title)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                Text(title).fixedSize()
+                (Text(name) + Text(" - " + month.title).font(.subheadline)).fixedSize()
+                (Text(name) + Text(" - " + month.abbreviated).font(.subheadline)).fixedSize()
+                // Dimensiona la riga in base al nome da solo. Se entra, lasciala
+                // su una riga comprimendo quanto basta per la data numerica.
+                Text(name).fixedSize().hidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .leading) {
+                        (Text(name) + Text(" - " + month.numeric).font(.caption.weight(.medium)))
+                            .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.72)
+                    }
+                Text(name) + Text(" - " + month.abbreviated).font(.subheadline)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+        }
+    }
+}
+
 // MARK: - ProjectRowView
 struct ProjectRowView: View {
     let project: Project
@@ -2977,10 +3245,13 @@ struct ProjectRowView: View {
                 }
             }) {
                 HStack {
-                    Text(project.displayName)
-                        .foregroundColor(running ? .black : .primary)
-                    Spacer()
+                    if isBackupRow, let month = project.titleMonth {
+                        MonthlyTitle(name: project.archiveSortName, month: month,
+                                     full: projectManager.preferences.fullMonthTitles == true)
+                    } else { Text(project.displayName) }
+                    Spacer(minLength: 0)
                 }
+                .foregroundColor(running ? .black : .primary)
                 .padding(.vertical, 8)
                 .padding(.horizontal, 10)
             }
@@ -2993,6 +3264,7 @@ struct ProjectRowView: View {
             Button(action: { showSheet = true }) {
                 Text(editingProjects ? "Rinomina o Elimina" : "Etichetta")
                     .font(.footnote)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(.blue)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 10)
@@ -3540,10 +3812,10 @@ struct NoteView: View {
     let compact: Bool
     @Binding var editingProject: Project?
     var focusRowID: UUID? = nil
+    var focusToken: UUID? = nil
     var startEditing = false
     var onHistory: (() -> Void)? = nil
     var storyMonth: NoteMonth? = nil
-    var editSource: (() -> Void)? = nil
     @State private var didPresentEditor = false
     private var isEditingNote: Bool { editingProject != nil }
     @State private var editedRows: [NoteRow] = []
@@ -3554,7 +3826,7 @@ struct NoteView: View {
     @State private var calendarRow: NoteRow?
     @State private var selectedDay = Date()
     @State private var showingMemory = false
-    @State private var saveFirst = false
+    @State private var stagedDates: [UUID: Date] = [:]
     @State private var pendingMoves: [MonthMove] = []
     @State private var proposed: MonthMove?
     @State private var decisions: [UUID: Bool] = [:]
@@ -3564,7 +3836,8 @@ struct NoteView: View {
         guard !saving else { return }
         saving = true
         decisions = [:]
-        pendingMoves = projectManager.library.proposedMoves(editedRows, from: project, now: Date())
+        pendingMoves = projectManager.library.proposedMoves(editedRows, from: project,
+                                                            staged: stagedDates, now: Date())
         advanceSave()
     }
 
@@ -3574,7 +3847,8 @@ struct NoteView: View {
             proposed = pendingMoves.removeFirst()
         } else {
             saving = false
-            if projectManager.saveRows(editedRows, for: project, moves: decisions) {
+            if projectManager.saveRows(editedRows, for: project, moves: decisions, staged: stagedDates) {
+                stagedDates.removeAll()
                 editingProject = nil
                 isFullscreenEdit = false
             }
@@ -3597,12 +3871,31 @@ struct NoteView: View {
         return Date()
     }
 
+    private var headingMonth: NoteMonth? {
+        if let storyMonth { return storyMonth }
+        if let period = project.period { return period }
+        guard projectManager.backupProjects.contains(where: { $0.id == project.id }) else { return nil }
+        return project.titleMonth
+    }
+
+    @ViewBuilder private var heading: some View {
+        if let month = headingMonth {
+            VStack(alignment: .leading, spacing: 3) {
+                MonthlyTitle(name: storyMonth != nil ? project.projectName : project.archiveSortName, month: month,
+                             full: projectManager.preferences.fullMonthTitles == true)
+                    .font(.title3.bold())
+                    .lineLimit(compact ? 1 : 3)
+                    .underline(true, color: projectNameColor)
+                Text(project.totalProjectTimeString).font(.headline.monospacedDigit())
+            }.foregroundStyle(.black)
+        } else {
+            Text("\(project.displayName): \(project.totalProjectTimeString)")
+                .font(.title3.bold()).lineLimit(compact ? 1 : 3)
+                .underline(true, color: projectNameColor).foregroundColor(.black)
+        }
+    }
+
     @ViewBuilder private var title: some View {
-        let text = storyMonth == nil ? "\(project.displayName): \(project.totalProjectTimeString)" : project.projectName
-        let heading = Text(text).font(.title3.bold())
-            .lineLimit(compact ? 1 : 3)
-            .underline(true, color: projectNameColor)
-            .foregroundColor(.black)
         if let onHistory, !isEditingNote {
             Button(action: onHistory) {
                 HStack(spacing: 5) {
@@ -3638,14 +3931,26 @@ struct NoteView: View {
 
     private func rowActions(_ row: NoteRow) -> some View {
         HStack(spacing: 4) {
-            Button {
-                moveRowRequest = row
-            } label: {
-                Image(systemName: "arrow.up.right.circle").frame(width: 34, height: 38)
+            if stagedDates[row.id] != nil {
+                if row.recalled == true || row.recalledPositions != nil {
+                    Text("≈").font(.title2.bold()).foregroundStyle(.blue)
+                        .frame(width: 34, height: 38)
+                        .accessibilityLabel("A memoria, da salvare")
+                } else {
+                    Image(systemName: "square.and.arrow.down").font(.body).foregroundStyle(.blue)
+                        .frame(width: 34, height: 38).accessibilityLabel("Da salvare")
+                }
+            } else {
+                Button {
+                    moveRowRequest = row
+                } label: {
+                    Image(systemName: "arrow.up.right.circle").frame(width: 34, height: 38)
+                }
+                .disabled(row.isEmpty)
+                .accessibilityLabel("Sposta riga")
             }
-            .disabled(row.isEmpty)
-            .accessibilityLabel("Sposta riga")
             Button(role: .destructive) {
+                stagedDates[row.id] = nil
                 editedRows.removeAll { $0.id == row.id }
             } label: {
                 Image(systemName: "minus.circle.fill").frame(width: 34, height: 38)
@@ -3687,7 +3992,8 @@ struct NoteView: View {
                             .accessibilityLabel("Orari")
                         Text(row.totalTimeString).monospacedDigit().fixedSize()
                     }
-                    TextField("Note", text: binding.note).textFieldStyle(.roundedBorder)
+                    TextField("Note", text: binding.note, axis: .vertical)
+                        .lineLimit(1...4).textFieldStyle(.roundedBorder)
                 }
             }
         }
@@ -3781,7 +4087,7 @@ struct NoteView: View {
                         }
                         title
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                     if isEditingNote {
                         VStack {
                             Button(action: requestSave) {
@@ -3796,6 +4102,7 @@ struct NoteView: View {
                             }
 
                             Button(action: {
+                                stagedDates.removeAll()
                                 editingProject = nil
                                 isFullscreenEdit = false
                             }) {
@@ -3805,15 +4112,12 @@ struct NoteView: View {
                         }
                         .font(.body)
                         .fixedSize()
-                    } else if storyMonth != nil, let onHistory {
-                        Button(action: onHistory) {
-                            HStack(spacing: 6) {
-                                Text("Storia")
-                                Image(systemName: "xmark").font(.caption.bold())
-                            }
-                            .font(.subheadline.bold()).padding(.horizontal, 12).frame(height: 36)
-                            .foregroundStyle(.black).background(.white, in: Capsule())
-                        }.accessibilityLabel("Esci da Storia")
+                    } else if storyMonth != nil {
+                        Button { onHistory?() } label: {
+                            Text("Storia")
+                                .font(.subheadline.bold()).padding(.horizontal, 14).frame(height: 36)
+                                .foregroundStyle(.black).background(.white, in: Capsule())
+                        }.fixedSize().accessibilityLabel("Esci da Storia")
                     } else {
                         Button(action: {
                             editedRows = project.noteRows
@@ -3827,17 +4131,6 @@ struct NoteView: View {
                     }
                 }
                 .padding(.bottom, 5)
-
-                if let month = storyMonth, let editSource {
-                    HStack(spacing: 8) {
-                        Text(month.title).font(.headline)
-                        Spacer(minLength: 0)
-                        Text(project.totalProjectTimeString).font(.headline.monospacedDigit())
-                        Button("Modifica", action: editSource)
-                    }
-                    .lineLimit(1).minimumScaleFactor(0.75)
-                    .padding(10).background(.white.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-                }
 
                 // ─── Edit mode ───
                 if isEditingNote {
@@ -3858,16 +4151,9 @@ struct NoteView: View {
 
                             Spacer()
 
-                            Button {
-                                if editedRows.filter({ !$0.isEmpty }) == project.noteRows.filter({ !$0.isEmpty }) {
-                                    showingMemory = true
-                                } else { saveFirst = true }
-                            } label: {
+                            Button { showingMemory = true } label: {
                                 Label("A memoria", systemImage: "clock.badge.plus")
                                     .font(.subheadline.bold()).frame(minHeight: 40)
-                            }
-                            .alert("Salva prima le modifiche alla nota", isPresented: $saveFirst) {
-                                Button("OK", role: .cancel) {}
                             }
                             Spacer()
 
@@ -3899,7 +4185,7 @@ struct NoteView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             let tokens = row.orari.split(whereSeparator: \.isWhitespace)
                                             ForEach(Array(tokens.enumerated()), id: \.offset) { index, token in
-                                                Text((index == 0 && row.recalled == true ? "≈ " : "") + String(token))
+                                                Text(row.displayToken(token, at: index))
                                                     .lineLimit(token.count <= 14 ? 1 : nil)
                                                     .minimumScaleFactor(0.73)
                                             }
@@ -3935,6 +4221,9 @@ struct NoteView: View {
                                 readProxy.scrollTo(focusRowID, anchor: .center)
                             } else if let last { readProxy.scrollTo(last, anchor: .bottom) }
                         }
+                        .onChange(of: focusToken) {
+                            if let focusRowID { readProxy.scrollTo(focusRowID, anchor: .center) }
+                        }
                     }
                 }
             }
@@ -3968,12 +4257,11 @@ struct NoteView: View {
             calendarSheet(for: row.id)
         }
         .sheet(isPresented: $showingMemory) {
-            MemorySheet(manager: projectManager, project: project, date: memoryDate) {
-                if let current = projectManager.library.item(project.id) {
-                    editedRows = current.noteRows
-                    editingProject = current
-                }
-            }
+            MemorySheet(manager: projectManager, project: project, date: memoryDate,
+                        destination: .editor(rows: editedRows) { rows in
+                            for row in rows { stagedDates[row.id] = row.date }
+                            editedRows.append(contentsOf: rows)
+                        })
         }
         .sheet(item: $moveRowRequest) { row in
             MoveRowSheet(
@@ -4062,7 +4350,8 @@ struct ComeFunzionaSheetView: View {
                         • I Progetti Correnti rappresentano i percorsi che attraversi ogni giorno, le Mensilità Passate i ricordi rievocati davanti al focolare d'un rifugio.
                         • In Gestione Progetti trovi i progetti correnti e quelli archiviati nelle Mensilità Passate.
                         • Un progetto ha un solo nome e al massimo un’etichetta. Rinomina e cambio etichetta valgono per tutte le mensilità collegate. Elimina rimuove solo la nota scelta.
-                        • I vecchi archivi non vengono collegati per somiglianza del nome. In «Riunisci progetti» seleziona le note della stessa etichetta e una destinazione nuova o esistente. Le date delle righe determinano i mesi. Controlla gli avvisi: non si eliminano doppioni in automatico. Puoi correggere le date o lasciare singole righe al loro posto.
+                        • Progetti omonimi possono avere Storie separate: rinominare non li collega. In «Riunisci progetti» seleziona le note della stessa etichetta e scegli il progetto esistente in Home. Se Storia trova archivi omonimi indipendenti, puoi controllarli anche da lì. Verifica le date nell’anteprima: puoi correggere o escludere singole righe, nessun orario viene eliminato automaticamente.
+                        • Nei titoli lunghi il mese si abbrevia per fare spazio al nome. Per leggerlo sempre per esteso attiva «Mostra mese e anno per esteso nei titoli» in Impostazioni.
                         • Le note passate sono ordinate per etichetta, progetto e mese più recente. Il primo trascinamento attiva l’ordine manuale. Dall’ingranaggio puoi ripristinare l’ordine automatico, nascondere la sezione passata o i lucchetti e mantenere tutte le etichette aperte.
                         """)
                             .font(.body)
@@ -4090,7 +4379,7 @@ struct ComeFunzionaSheetView: View {
 
                         Text("""
                         • Il pulsante giallo con le frecce funge da bussola: spostati avanti e indietro tra i percorsi.
-                        • Tocca il titolo per entrare in «Storia»: su va al mese precedente, giù al successivo, saltando i mesi vuoti. Tocca il totale annuale per vedere tutti gli anni. I totali seguono le date delle righe, anche per quelle lasciate nel mese di origine. Tocca di nuovo il titolo o «Storia ×» per ritrovare progetto e filtri.
+                        • Tocca il titolo per consultare «Storia»: su va al mese precedente, giù al successivo, saltando i mesi vuoti. Tocca il totale annuale per vedere tutti gli anni. I totali seguono le date delle righe, anche per quelle lasciate nel mese di origine. Tocca il titolo o «Storia» per ritrovare progetto e filtri. Per modificare una nota aprila dalla Home o da Giornata.
                         • Se esplori il rifugio (coi registri delle Mensilità Passate), il cronometro lascerà posto ad una scorciatoia per tornare ai percorsi attivi.
                         • La lente nella Home filtra le frecce rispettando anni, etichette visibili e lucchetto. In Impostazioni puoi escludere anche i gruppi chiusi. Se un filtro esclude l’intera etichetta bloccata, il lucchetto si apre.
                         • La lente in Gestione Progetti cerca anche in tutti i gruppi nascosti o chiusi. Alla chiusura della ricerca ritroverai i tuoi filtri.
@@ -4103,10 +4392,11 @@ struct ComeFunzionaSheetView: View {
                     Group {
                         Text("A memoria").font(.headline)
                         Text("""
-                        • Tieni premuto «Pigia il tempo» e scegli «A memoria», oppure aprilo da Modifica o da Giornata. Seleziona il giorno, la durata e una fascia. Controlla gli orari proposti prima di registrare.
-                        • In «Periodo» tocca due date o trascina sul calendario. Usa Lun–ven, escludi giorni con la spunta o tocca un totale giornaliero per fissarlo o sbloccarlo. Il resto si ridistribuisce, senza perdere minuti. Il testo blu alterna totale comprensivo delle ore già segnate nel periodo e ore da aggiungere.
-                        • Una riga per giorno, anche con più intervalli e una sola spunta in Rendiconto. Se resta una sovrapposizione devi confermarla. Il turno notturno conta nel giorno di partenza. Ogni riga va nella mensilità giusta. Dopo il salvataggio puoi annullare tutta l’operazione.
-                        • ≈ distingue gli orari ricostruiti, non la durata. Le ore registrate si sommano normalmente; il tempo coperto è indicativo se ci sono orari ricostruiti. Per renderli precisi basta modificare la cella degli orari.
+                        • Tieni premuto «Pigia il tempo» e scegli «A memoria», oppure aprilo da Modifica o da Giornata. Sul calendario tocca due volte la stessa data per un solo giorno, oppure due date diverse per un periodo. Puoi anche trascinare tra due giorni.
+                        • Scegli durata e fascia. Per più giorni puoi limitarti a Lun–ven, escludere giorni o toccare un totale giornaliero per fissarlo o sbloccarlo. Il testo blu alterna il totale comprensivo delle ore già segnate e le ore da aggiungere. Le sovrapposizioni richiedono conferma. La notte conta nel giorno di partenza.
+                        • Da Modifica, «Aggiungi alla nota» prepara righe separate: «Annulla» le scarta, «Salva» le invia alle mensilità giuste. Da «Pigia il tempo» e Giornata registri direttamente e puoi annullare l’operazione.
+                        • Nella stessa nota, al salvataggio gli intervalli del giorno si ordinano in una riga, con tutti gli appunti. I cronometri restano separati fino allo stop e le righe non valide restano da correggere. Se aggiungi ore a una giornata già riportata, ricontrollala in Rendiconto.
+                        • ≈ precede solo gli intervalli ricostruiti, non la durata. Le ore si sommano normalmente; il tempo coperto è indicativo se ci sono orari ricostruiti. Correggere a mano un intervallo toglie il simbolo solo da quello.
                         """).font(.body).lineSpacing(4)
                     }
 
@@ -4114,7 +4404,7 @@ struct ComeFunzionaSheetView: View {
                         Text("Il tempo sul sentiero")
                             .font(.headline)
                         Text("""
-                        • Il cronometro numerato tra Gestione Progetti e il pulsante giallo elenca tutte le attività aperte, anche nascoste o archiviate. Tocca una voce per leggere o modificare la nota. «Ferma» chiude solo quell'intervallo. Dopo 24 ore devi confermare la durata oppure correggere la nota.
+                        • Il cronometro numerato tra Gestione Progetti e il pulsante giallo elenca tutte le attività aperte, anche nascoste o archiviate. Tocca una voce per andare alla riga nella Home, senza fermare il cronometro. «Ferma» chiude solo quell'intervallo. Dopo 24 ore devi confermare la durata oppure correggere la nota.
                         • Nelle Impostazioni puoi disattivare la visualizzazione sulla schermata di blocco e sulla Dynamic Island. Mostra il timer più recente e il numero degli altri. Tocca la scheda per aprire l'elenco o «Ferma» per chiudere il timer visibile. Il limite di 8 ore di iOS riguarda solo la visualizzazione.
                         • Nell'orologio, «Giornata» ordina gli intervalli e segnala pause non registrate e sovrapposizioni. Le ore registrate sommano gli intervalli chiusi; il tempo coperto conta una sola volta le ore in comune. Tocca un intervallo per aprire la relativa riga.
                         • Per recuperare una pausa già trascorsa, tocca «Non registrato». Scegli un progetto corrente o passato, anche nascosto, e conferma. L'intervallo viene inserito nella nota senza spostare la Home né interrompere i cronometri.
@@ -4376,14 +4666,6 @@ private struct IntervalNote: Identifiable {
         edit = false
     }
 
-    init?(project: Project, month: NoteMonth) {
-        guard let row = project.noteRows.first(where: { $0.date.map(NoteMonth.init) == month }),
-              let date = row.date else { return nil }
-        projectID = project.id
-        rowID = row.id
-        day = date
-        edit = true
-    }
 }
 
 private struct IntervalNoteSheet: View {
@@ -4509,7 +4791,7 @@ private struct TimersSheet: View {
         let label = manager.labels.first { $0.id == item.labelID }
         return VStack(alignment: .leading, spacing: 10) {
             Button {
-                note = IntervalNote(item: item)
+                if manager.showTimerOnHome(item.id) { dismiss() }
             } label: {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
@@ -4525,7 +4807,7 @@ private struct TimersSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Apre la nota alla riga del cronometro")
+            .accessibilityHint("Vai alla riga del cronometro nella Home")
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     if item.isOvernight(at: now) {
@@ -6067,9 +6349,13 @@ private struct MergeProjectsSheet: View {
     @State private var discard = false
     @State private var saved: LibraryUndo?
 
-    init(manager: ProjectManager) {
+    init(manager: ProjectManager, suggestion: MergeChoice? = nil) {
         self.manager = manager
         _original = State(initialValue: manager.library)
+        if let suggestion {
+            _choice = State(initialValue: suggestion)
+            _step = State(initialValue: 2)
+        }
     }
 
     private var sources: [Project] { original.backupProjects.filter { choice.sources.contains($0.id) } }
@@ -6161,7 +6447,7 @@ private struct MergeProjectsSheet: View {
 
     private var destinationList: some View {
         let options = self.options
-        let names = Project.choiceNames(in: original.allProjects)
+        let names = Project.choiceNames(in: options)
         let name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let duplicate = options.contains { $0.projectName.localizedCaseInsensitiveCompare(name) == .orderedSame }
         return List {
@@ -6212,10 +6498,13 @@ private struct MergeProjectsSheet: View {
     }
 
     private func preview(_ review: MergeReview) -> some View {
-        let target = review.destination.flatMap { Project.choiceNames(in: original.allProjects)[$0.familyID] }
+        let target = review.destination.flatMap { Project.choiceNames(in: options)[$0.familyID] }
         return List {
             Section {
-                Text(target ?? review.title).font(.title2.bold())
+                if let destination = review.destination, original.projects.contains(where: { $0.id == destination.id }) {
+                    Label(target ?? review.title, systemImage: "house")
+                        .font(.title2.bold()).accessibilityHint("Progetto di destinazione in Home")
+                } else { Text(target ?? review.title).font(.title2.bold()) }
                 Text("Le date delle righe determinano il mese. Le righe deselezionate rimangono nelle note di origine.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 let split = Set(review.months.flatMap(\.lines).map(\.source.id)).filter { id in
@@ -6376,6 +6665,10 @@ struct SettingsSheetView: View {
                         enabled: prefs.pastMonthsVisible) {
                     projectManager.setPreference(\.pastMonthsVisible, !prefs.pastMonthsVisible)
                 }
+                setting("Mostra mese e anno per esteso nei titoli", accessibility: "Titoli mensili per esteso",
+                        enabled: prefs.fullMonthTitles == true) {
+                    projectManager.setPreference(\.fullMonthTitles, prefs.fullMonthTitles != true)
+                }
                 setting("Riordina automaticamente le note passate", accessibility: "Ordine automatico",
                         enabled: prefs.sortsPast) {
                     projectManager.setPreference(\.automaticPastOrder, !prefs.sortsPast)
@@ -6417,6 +6710,13 @@ struct CreateProjectWithLabelSheet: View {
     let label: ProjectLabel
     @Environment(\.presentationMode) var presentationMode
     @State private var projectName = ""
+    @State private var nameInUse = false
+
+    private func create() {
+        if projectManager.addProject(name: projectName, labelID: label.id) {
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
     @FocusState private var isTextFieldFocused: Bool  // ← AGGIUNTO
 
     var body: some View {
@@ -6458,9 +6758,8 @@ struct CreateProjectWithLabelSheet: View {
                     
                     isTextFieldFocused = false  // ← rimuovi focus prima di chiudere
                     
-                    if projectManager.addProject(name: trimmed, labelID: label.id) {
-                        presentationMode.wrappedValue.dismiss()
-                    }
+                    if projectManager.library.hasNamesake(trimmed, label: label.id) { nameInUse = true }
+                    else { create() }
                 }
                 .font(.headline)
                 .foregroundColor(.white)
@@ -6478,7 +6777,19 @@ struct CreateProjectWithLabelSheet: View {
                 isTextFieldFocused = true
             }
         }
+        .duplicateProjectAlert($nameInUse, create: create)
         .storageErrors(projectManager)
+    }
+}
+
+private extension View {
+    func duplicateProjectAlert(_ presented: Binding<Bool>, create: @escaping () -> Void) -> some View {
+        alert("Nome già in uso", isPresented: presented) {
+            Button("Crea progetto separato", action: create)
+            Button("Annulla", role: .cancel) {}
+        } message: {
+            Text("Il nuovo progetto avrà una Storia separata. Il nome non collega automaticamente le mensilità passate.")
+        }
     }
 }
 
@@ -6486,6 +6797,11 @@ struct ProjectManagerView: View {
     @ObservedObject var projectManager: ProjectManager
 
     @State private var newProjectName = ""
+    @State private var nameInUse = false
+
+    private func addProject() {
+        if projectManager.addProject(name: newProjectName) { newProjectName = "" }
+    }
     @State private var showEtichette = false
 
     @State private var showImport = false
@@ -6658,7 +6974,8 @@ struct ProjectManagerView: View {
                             .textFieldStyle(RoundedBorderTextFieldStyle())
                         Button(action: {
                             guard !newProjectName.isEmpty else { return }
-                            if projectManager.addProject(name: newProjectName) { newProjectName = "" }
+                            if projectManager.library.hasNamesake(newProjectName, label: nil) { nameInUse = true }
+                            else { addProject() }
                         }) {
                             Text("Crea")
                                 .font(.title3)
@@ -6670,6 +6987,7 @@ struct ProjectManagerView: View {
                                 )
                         }
                         .contentShape(Rectangle())
+                        .duplicateProjectAlert($nameInUse, create: addProject)
 
                         Button(action: { showEtichette = true }) {
                             Text("Etichette")
@@ -7125,7 +7443,8 @@ private struct MemoryProjectList: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } } }
             .searchable(text: $term, prompt: "Cerca progetto")
             .sheet(item: $selected, onDismiss: { if registered { dismiss() } }) { project in
-                MemorySheet(manager: manager, project: project, date: date) { registered = true }
+                MemorySheet(manager: manager, project: project, date: date,
+                            destination: .direct { registered = true })
             }
         }
     }
@@ -7133,18 +7452,17 @@ private struct MemoryProjectList: View {
 
 private struct MemoryCalendar: View {
     let range: ClosedRange<Date>
-    let multiple: Bool
     let choose: (ClosedRange<Date>) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let cancel: () -> Void
     @State private var month: Date
     @State private var anchor: Date?
     @State private var drag: ClosedRange<Date>?
     private let cal = NoteDay.calendar
     private let height: CGFloat = 45
 
-    init(range: ClosedRange<Date>, multiple: Bool, choose: @escaping (ClosedRange<Date>) -> Void) {
+    init(range: ClosedRange<Date>, cancel: @escaping () -> Void, choose: @escaping (ClosedRange<Date>) -> Void) {
         self.range = range
-        self.multiple = multiple
+        self.cancel = cancel
         self.choose = choose
         _month = State(initialValue: GoalPeriod.month.dates(containing: range.lowerBound).lowerBound)
     }
@@ -7164,10 +7482,8 @@ private struct MemoryCalendar: View {
     }
 
     private func select(_ day: Date) {
-        if multiple && anchor == nil { anchor = day; return }
-        let first = anchor ?? day
+        guard let first = anchor else { anchor = day; return }
         choose(min(first, day)...max(first, day))
-        dismiss()
     }
 
     private func calendar(_ geo: GeometryProxy) -> some View {
@@ -7186,35 +7502,47 @@ private struct MemoryCalendar: View {
             ForEach(0..<(offset + count), id: \.self) { index in
                 if index >= offset, let date = cal.date(byAdding: .day, value: index - offset, to: month) {
                     let end = selection.lowerBound == date || selection.upperBound == date
+                    let selecting = anchor != nil || drag != nil
                     Button { select(date) } label: {
                         Text(String(index - offset + 1)).font(.body.weight(end ? .bold : .regular))
                             .frame(maxWidth: .infinity, minHeight: height)
-                            .foregroundStyle(end ? Color.black : Color.primary)
-                            .background { if end { Circle().fill(.yellow).padding(2) } }
-                            .background(selection.contains(date) ? Color.yellow.opacity(0.23) : .clear)
+                            .foregroundStyle(end && selecting ? Color.black : Color.primary)
+                            .background {
+                                if end && selecting { Circle().fill(.yellow).padding(2) }
+                                else if end { Circle().stroke(Color.yellow, lineWidth: 2).padding(3) }
+                            }
+                            .background(selection.contains(date) && selection.lowerBound != selection.upperBound
+                                        ? Color.yellow.opacity(0.23) : .clear)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    // Un doppio tocco rapido può produrre una sola attivazione del
+                    // pulsante. Due tocchi distinti continuano a usare select(_:).
+                    .simultaneousGesture(TapGesture(count: 2).onEnded {
+                        guard allowed.contains(date), anchor == nil || anchor == date else { return }
+                        choose(date...date)
+                    })
                     .disabled(!allowed.contains(date)).opacity(allowed.contains(date) ? 1 : 0.3)
                     .accessibilityLabel(NoteDay.string(date, format: "d MMMM yyyy"))
-                    .accessibilityAddTraits(selection.contains(date) ? .isSelected : [])
+                    .accessibilityAddTraits(selecting && selection.contains(date) ? .isSelected : [])
                 } else { Color.clear.frame(height: height) }
             }
         }
         .highPriorityGesture(DragGesture(minimumDistance: 12)
             .onChanged { event in
-                guard multiple, let start = day(at: event.startLocation),
+                guard let start = day(at: event.startLocation),
                       let end = day(at: event.location) else { return }
                 drag = min(start, end)...max(start, end)
-            }.onEnded { _ in
-                guard let drag else { return }
-                choose(drag)
-                dismiss()
-            }, including: multiple ? .all : .subviews)
+            }.onEnded { event in
+                defer { drag = nil }
+                guard let start = day(at: event.startLocation), let end = day(at: event.location) else { return }
+                if start == end { select(end) }
+                else { choose(min(start, end)...max(start, end)) }
+            })
     }
 
     var body: some View {
-        NavigationStack {
+        ScrollView {
             VStack(spacing: 10) {
                 HStack {
                     changeMonth(-1)
@@ -7229,27 +7557,26 @@ private struct MemoryCalendar: View {
                     }
                 }
                 GeometryReader { geo in calendar(geo) }.frame(height: 6 * height)
-                if multiple {
-                    Text(anchor.map { "Dal \(NoteDay.string($0, format: "d MMMM yyyy")) · scegli l’altro estremo" }
-                        ?? "Trascina tra due giorni oppure tocca inizio e fine.")
-                        .font(.subheadline).multilineTextAlignment(.center)
-                }
+                Text(anchor.map { "Tocca di nuovo il \(NoteDay.string($0, format: "d MMMM")) per un solo giorno, oppure scegli l’altra data." }
+                    ?? "Tocca due volte lo stesso giorno o due date diverse per un periodo.")
+                    .font(.subheadline).multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
                 Spacer(minLength: 0)
             }.padding(.horizontal)
-            .navigationTitle(multiple ? "Periodo" : "Giorno")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Oggi") {
-                        let today = cal.startOfDay(for: Date())
-                        month = GoalPeriod.month.dates(containing: today).lowerBound
-                        select(today)
-                    }
+        }
+        .navigationTitle("A memoria")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Annulla", action: cancel) }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Oggi") {
+                    let today = cal.startOfDay(for: Date())
+                    month = GoalPeriod.month.dates(containing: today).lowerBound
+                    select(today)
                 }
             }
         }
-        .presentationDetents([.height(475), .large])
     }
 }
 
@@ -7413,14 +7740,26 @@ private struct FixedDaySheet: View {
 }
 
 private struct MemorySheet: View {
+    enum Destination {
+        case direct(() -> Void)
+        case editor(rows: [NoteRow], insert: ([NoteRow]) -> Void)
+
+        var draftRows: [NoteRow]? {
+            if case let .editor(rows, _) = self { return rows }
+            return nil
+        }
+    }
+
     @ObservedObject var manager: ProjectManager
     let project: Project
-    let changed: () -> Void
+    let destination: Destination
     @Environment(\.dismiss) private var dismiss
     @State private var draft: MemoryRequest
     @State private var amount = MemoryAmount(120)
-    @State private var multiple = false
-    @State private var showDates = false
+    @State private var showDates = true
+    @State private var didChooseDates = false
+    @State private var didStage = false
+    private var multiple: Bool { draft.from != draft.to }
     @State private var pinning: MemoryPlan.Day?
     @State private var dirty = false
     @State private var discard = false
@@ -7430,10 +7769,10 @@ private struct MemorySheet: View {
     @State private var index: MemoryIndex?
     @State private var keyboardUp = false
 
-    init(manager: ProjectManager, project: Project, date: Date, changed: @escaping () -> Void) {
+    init(manager: ProjectManager, project: Project, date: Date, destination: Destination) {
         self.manager = manager
         self.project = project
-        self.changed = changed
+        self.destination = destination
         let day = NoteDay.calendar.startOfDay(for: min(date, Date()))
         _draft = State(initialValue: MemoryRequest(from: day, to: day, minutes: 120, band: .morning))
     }
@@ -7442,7 +7781,6 @@ private struct MemorySheet: View {
         var request = draft
         request.minutes = amount.minutes ?? 0
         if !multiple {
-            request.to = request.from
             request.excluded.removeAll()
             request.pinned.removeAll()
             request.weekdaysOnly = false
@@ -7458,11 +7796,10 @@ private struct MemorySheet: View {
                 Text("A memoria").font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
                 Text(project.projectName).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Button { showDates = true } label: {
+            Button { keyboardUp = false; showDates = true } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "calendar")
-                    if multiple && draft.from == draft.to { Text("Da – A") }
-                    else { Text(multiple ? "\(start)\n\(end)" : start) }
+                    Text(multiple ? "\(start)\n\(end)" : start)
                 }
                 .font(.subheadline.weight(.semibold))
                 .frame(minHeight: 40).padding(.horizontal, 12)
@@ -7569,17 +7906,30 @@ private struct MemorySheet: View {
     }
 
     private func save(_ plan: MemoryPlan, overlap: Bool) {
-        guard saved == nil, manager.recordMemory(plan, for: project, allowOverlap: overlap) else { return }
-        registered = "\(minutesString(plan.added)) in \(project.projectName)"
-        saved = manager.lastBatch
-        dirty = false
-        changed()
+        guard saved == nil, !didStage else { return }
+        switch destination {
+        case .editor(let rows, let insert):
+            do {
+                try manager.checkMemory(plan, for: project, draftRows: rows, allowOverlap: overlap, now: Date())
+                didStage = true
+                dirty = false
+                insert(plan.inserted.map(\.newRow))
+                dismiss()
+            } catch { manager.operationError = error.localizedDescription }
+        case .direct(let changed):
+            guard manager.recordMemory(plan, for: project, allowOverlap: overlap) else { return }
+            registered = "\(minutesString(plan.added)) in \(project.projectName)"
+            saved = manager.lastBatch
+            dirty = false
+            changed()
+        }
     }
 
     private func saveBar(_ plan: MemoryPlan) -> some View {
         let error = amount.minutes == nil ? "Inserisci ore intere e minuti da 0 a 59." : plan.error
         let count = plan.inserted.count
-        let title = multiple ? "Registra \(count) \(count == 1 ? "riga" : "righe")" : "Registra"
+        let action = destination.draftRows == nil ? "Registra" : "Aggiungi alla nota"
+        let title = multiple && destination.draftRows == nil ? "Registra \(count) \(count == 1 ? "giorno" : "giorni")" : action
         return VStack(spacing: 8) {
             if let error {
                 Text(error).font(.footnote.weight(.medium)).multilineTextAlignment(.center).foregroundStyle(.red)
@@ -7591,7 +7941,7 @@ private struct MemorySheet: View {
                 if plan.overlap > 0 { confirm = plan }
                 else { save(plan, overlap: false) }
             } label: {
-                Text(error != nil ? "Registra" : (plan.overlap > 0 ? "Controlla sovrapposizione" : title))
+                Text(error != nil ? action : (plan.overlap > 0 ? "Controlla sovrapposizione" : title))
                     .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
                     .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
             }
@@ -7603,14 +7953,6 @@ private struct MemorySheet: View {
         ScrollView {
             VStack(spacing: 16) {
                 heading
-                Picker("Registrazione", selection: $multiple) {
-                    Text("Giorno").tag(false)
-                    Text("Periodo").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: multiple) { _, value in
-                    if value && draft.from == draft.to { showDates = true }
-                }
                 MemoryDuration(amount: $amount)
                 if plan.existing > 0 {
                     Button { draft.includeExisting.toggle() } label: {
@@ -7656,16 +7998,34 @@ private struct MemorySheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let saved {
+                if showDates {
+                    MemoryCalendar(range: draft.from...draft.to, cancel: {
+                        if didChooseDates { showDates = false } else { dismiss() }
+                    }) { range in
+                        guard showDates else { return }
+                        if range != (draft.from...draft.to) { dirty = true }
+                        draft.from = range.lowerBound
+                        draft.to = range.upperBound
+                        draft.excluded = draft.excluded.filter { range.contains($0) }
+                        draft.pinned = draft.pinned.filter { range.contains($0.key) }
+                        if !multiple {
+                            draft.excluded.removeAll()
+                            draft.pinned.removeAll()
+                            draft.weekdaysOnly = false
+                        }
+                        didChooseDates = true
+                        showDates = false
+                    }
+                } else if let saved {
                     SavedBatchView(manager: manager, receipt: saved, summary: registered,
-                                   close: { dismiss() }, undone: { changed(); dismiss() })
+                                   close: { dismiss() }, undone: { dismiss() })
                 } else if let index, index.revision == manager.timeRevision {
                     TimelineView(.everyMinute) { _ in
                         form(MemoryPlan(request, index: index, now: Date()))
                     }
                 } else { ProgressView("Calcolo in corso…") }
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(showDates ? .visible : .hidden, for: .navigationBar)
             .alert("Uscire senza registrare?", isPresented: $discard) {
                 Button("Rimani", role: .cancel) {}
                 Button("Esci", role: .destructive) { dismiss() }
@@ -7676,29 +8036,24 @@ private struct MemorySheet: View {
                 }
                 let more = examples.count > 4 ? "\nAltri conflitti: \(examples.count - 4)" : ""
                 let details = examples.prefix(4).joined(separator: "\n") + more
-                return Alert(title: Text("Registrare anche le ore sovrapposte?"),
+                let action = destination.draftRows == nil ? "Registrare" : "Aggiungere alla nota"
+                return Alert(title: Text("\(action) anche le ore sovrapposte?"),
                              message: Text("\(details)\n\nSaranno aggiunte tutte le \(minutesString(plan.added)), senza modificare le altre attività."),
                              primaryButton: .default(Text("Conferma")) { save(plan, overlap: true) },
                              secondaryButton: .cancel(Text("Indietro")))
-            }
-            .sheet(isPresented: $showDates) {
-                MemoryCalendar(range: request.from...request.to, multiple: multiple) { range in
-                    draft.from = range.lowerBound
-                    draft.to = range.upperBound
-                    draft.excluded = draft.excluded.filter { range.contains($0) }
-                    draft.pinned = draft.pinned.filter { range.contains($0.key) }
-                }
             }
             .sheet(item: $pinning) { day in
                 FixedDaySheet(day: day) { draft.pinned[day.date] = $0 }
             }
         }
         .background(DiscardGuard(protects: dirty && saved == nil) { discard = true })
+        .presentationDetents(showDates ? [.height(490), .large] : [.large])
         .presentationDragIndicator(.visible)
         .storageErrors(manager)
         .task(id: manager.timeRevision) {
             guard saved == nil else { return }
-            let projects = manager.library.allProjects, revision = manager.timeRevision
+            let projects = manager.memoryProjects(for: project, draftRows: destination.draftRows)
+            let revision = manager.timeRevision
             let family = project.familyID
             let result = await Task.detached(priority: .userInitiated) {
                 MemoryIndex(projects: projects, family: family, revision: revision)
@@ -7840,7 +8195,8 @@ private struct DelayedPunchSheet: View {
                 }
             }
             .sheet(isPresented: $memory, onDismiss: { if registered { dismiss() } }) {
-                MemorySheet(manager: manager, project: request.project, date: request.day) { registered = true }
+                MemorySheet(manager: manager, project: request.project, date: request.day,
+                            destination: .direct { registered = true })
             }
             .storageErrors(manager)
         }
@@ -7880,12 +8236,15 @@ private struct YellowControl: View {
 }
 
 private struct HistoryList: View {
-    let name: String
-    let history: ProjectHistory
+    @ObservedObject var manager: ProjectManager
+    let project: Project
     let select: (NoteMonth) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var showMerge = false
 
     var body: some View {
+        let history = ProjectHistory(project, in: manager.library)
+        let suggestion = manager.library.suggestedMerge(for: project)
         NavigationStack {
             List {
                 ForEach(history.totals.keys.sorted(by: >), id: \.self) { year in
@@ -7911,10 +8270,20 @@ private struct HistoryList: View {
                     Label("Righe senza data valida escluse: \(history.invalidCount)", systemImage: "exclamationmark.circle")
                         .font(.footnote).foregroundStyle(.red)
                 }
+                if let suggestion {
+                    Section {
+                        Button("Riunisci progetti") { showMerge = true }
+                    } header: {
+                        Text("Mensilità omonime non collegate: \(suggestion.sources.count)").textCase(nil)
+                    }
+                }
             }
-            .navigationTitle(name)
+            .navigationTitle(project.projectName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
+        }
+        .sheet(isPresented: $showMerge) {
+            MergeProjectsSheet(manager: manager, suggestion: suggestion)
         }
     }
 }
@@ -7926,9 +8295,9 @@ struct ContentView: View {
     @State private var story: ProjectHistory?
     @State private var storyMonth: NoteMonth?
     @State private var showAllMonths = false
-    @State private var showSources = false
-    @State private var storyNote: IntervalNote?
     @State private var emptyHistory = false
+    @State private var showMerge = false
+    @State private var suggestion: MergeChoice?
     @State private var delayed: DelayedPunch?
     @State private var showManager = false
     @State private var showNoSbatti = false
@@ -7957,7 +8326,8 @@ struct ContentView: View {
     }
 
     private func reconcileSearch(in matches: [Project]) {
-        guard story == nil, !isEditingNote, !showManager, !query.isEmpty else { return }
+        guard story == nil, !isEditingNote, !showManager, !query.isEmpty,
+              projectManager.timerFocus == nil else { return }
         if let first = matches.first, !matches.contains(where: { $0.id == projectManager.currentID }) {
             projectManager.select(first)
         }
@@ -8062,7 +8432,11 @@ struct ContentView: View {
         guard let project = projectManager.currentProject else { return }
         isHomeSearchFocused = false
         let history = ProjectHistory(project, in: projectManager.library)
-        guard !history.pages.isEmpty else { emptyHistory = true; return }
+        guard !history.pages.isEmpty else {
+            suggestion = projectManager.library.suggestedMerge(for: project)
+            emptyHistory = true
+            return
+        }
         storyMonth = projectManager.isBackup ? project.legacyPeriod : nil
         story = history
     }
@@ -8086,21 +8460,11 @@ struct ContentView: View {
         let minutes = history.totals[year] ?? 0
         return Group {
             NoteView(project: page.presentation, projectManager: projectManager, compact: compact,
-                     editingProject: .constant(nil), onHistory: leaveStory, storyMonth: page.id,
-                     editSource: {
-                         if page.sources.count > 1 { showSources = true }
-                         else if let source = page.sources.first { storyNote = IntervalNote(project: source, month: page.id) }
-                     })
+                     editingProject: .constant(nil), onHistory: leaveStory, storyMonth: page.id)
                 .id(page.id)
                 .environment(\.colorScheme, .light)
                 .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                 .clipped().padding(.horizontal, compact ? 6 : 20)
-                .confirmationDialog("Scegli la nota da modificare", isPresented: $showSources, titleVisibility: .visible) {
-                    ForEach(page.sources) { source in
-                        Button(source.displayName) { storyNote = IntervalNote(project: source, month: page.id) }
-                    }
-                    Button("Annulla", role: .cancel) {}
-                }
             HStack(spacing: 10) {
                 Button { showAllMonths = true } label: {
                     HStack(spacing: 6) {
@@ -8173,8 +8537,11 @@ struct ContentView: View {
                 if let story, let page = story.page(at: storyMonth) {
                     storyContent(story, page: page, compact: compact, size: size)
                 } else if let project = editingProject ?? projectManager.currentProject {
+                    let focus = projectManager.timerFocus
                     NoteView(project: project, projectManager: projectManager, compact: compact,
-                             editingProject: $editingProject, onHistory: openStory)
+                             editingProject: $editingProject,
+                             focusRowID: focus?.projectID == project.id ? focus?.rowID : nil,
+                             focusToken: focus?.token, onHistory: openStory)
                         .environment(\.colorScheme, .light)
                         .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                         .clipped()
@@ -8205,19 +8572,33 @@ struct ContentView: View {
             }
         }
         .storageErrors(projectManager)
-        .alert("Nessuna mensilità con date valide", isPresented: $emptyHistory) {
-            Button("OK", role: .cancel) {}
+        .alert(suggestion == nil ? "Nessuna mensilità con date valide" : "Mensilità non collegate",
+               isPresented: $emptyHistory) {
+            if suggestion != nil {
+                Button("Riunisci progetti") { showMerge = true }
+                Button("Annulla", role: .cancel) {}
+            } else { Button("OK", role: .cancel) {} }
+        } message: {
+            if let suggestion {
+                Text("Mensilità passate con lo stesso nome e la stessa etichetta: \(suggestion.sources.count). Rinominare non le collega. Controlla l’anteprima prima di riunirle a questo progetto.")
+            } else {
+                Text("Storia usa le date complete delle righe, non il nome del progetto. Per collegare vecchie note usa «Riunisci progetti» in Mensilità passate.")
+            }
+        }
+        .sheet(isPresented: $showMerge, onDismiss: {
+            if let project = projectManager.currentProject, project.id == suggestion?.target,
+               !ProjectHistory(project, in: projectManager.library).pages.isEmpty { openStory() }
+            suggestion = nil
+        }) {
+            MergeProjectsSheet(manager: projectManager, suggestion: suggestion)
         }
         .sheet(isPresented: $showAllMonths) {
-            if let story, let project = projectManager.currentProject {
-                HistoryList(name: project.projectName, history: story) { month in
+            if let project = projectManager.currentProject {
+                HistoryList(manager: projectManager, project: project) { month in
                     storyMonth = month
                     showAllMonths = false
                 }
             }
-        }
-        .fullScreenCover(item: $storyNote) { route in
-            IntervalNoteSheet(manager: projectManager, route: route)
         }
         .onChange(of: projectManager.timeRevision) { refreshStory() }
         .sheet(item: $delayed) { request in
@@ -8238,7 +8619,12 @@ struct ContentView: View {
                 showNoSbatti = false
             }
         }
-        .onChange(of: query) { reconcileSearch(in: list) }
+        .onChange(of: projectManager.timerFocus) {
+            if projectManager.timerFocus != nil { leaveStory(); showAllMonths = false }
+        }
+        .onChange(of: homeSearchCurrent) { projectManager.clearTimerFocus(); reconcileSearch(in: list) }
+        .onChange(of: homeSearchBackup) { projectManager.clearTimerFocus(); reconcileSearch(in: list) }
+        .onChange(of: showHomeSearch) { reconcileSearch(in: list) }
         .onChange(of: projectManager.currentID) { reconcileSearch(in: list) }
         .onChange(of: list.map(\.id)) { reconcileSearch(in: list) }
         .onChange(of: showManager) { reconcileSearch(in: list) }
