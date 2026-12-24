@@ -3054,3 +3054,176 @@ extension MonteOreTests {
         XCTAssertEqual(old.name, "Lunghissimo progetto - Novembre 2026")
     }
 }
+
+// MARK: - Monte Ore 4.9.3: posizione iniziale e suggerimenti di riunione
+
+extension MonteOreTests {
+    func testOpeningUsesSelectedNoteWithoutChangingSavedCollapseOrCycle() throws {
+        let label = ProjectLabel(title: "Studio", color: "#123456")
+        let project = Project(name: "Cinema", labelID: label.id)
+        let past = [sheet(project, 2025, 3, []), sheet(project, 2025, 4, [])]
+        let pm = install([project], past: past, labels: [label])
+        pm.setPreference(\.collapsedCurrentLabelIDs, [label.id])
+        pm.setPreference(\.collapsedBackupLabelIDs, [label.id])
+        pm.setPreference(\.cycleIncludesCollapsedLabels, false)
+        pm.select(past[0])
+        let before = pm.library
+        let opening = try XCTUnwrap(ProjectListOpening(pm.library, selection: pm.currentID))
+        XCTAssertTrue(opening.backup)
+        XCTAssertEqual(opening.projectID, past[0].id)
+        XCTAssertEqual(opening.revealLabel, label.id)
+        XCTAssertEqual(opening.revealFamily, project.id)
+        let rows = ArchiveOutline(pm.displayedBackupProjects(), expanded: [try XCTUnwrap(opening.revealFamily)],
+                                  searching: false).rows
+        XCTAssertEqual(rows.first(where: { $0.id == .note(opening.projectID) })?.note, past[0])
+        XCTAssertTrue(pm.navigationProjects(backup: true).isEmpty)
+        XCTAssertEqual(open().library, before)
+        XCTAssertEqual(open().currentID, past[0].id)
+        pm.select(project)
+        let current = try XCTUnwrap(ProjectListOpening(pm.library, selection: pm.currentID))
+        XCTAssertFalse(current.backup)
+        XCTAssertEqual(current.revealLabel, label.id)
+        XCTAssertNil(current.revealFamily)
+        XCTAssertEqual(pm.library, before)
+        pm.setPreference(\.allowCollapsing, false)
+        pm.setPreference(\.groupPastByProject, false)
+        let flat = try XCTUnwrap(ProjectListOpening(pm.library, selection: past[0].id))
+        XCTAssertNil(flat.revealFamily)
+        XCTAssertNil(flat.revealLabel)
+    }
+
+    func testOpeningRespectsHiddenLabelsYearsAndArchiveAndMissingSelections() throws {
+        let label = ProjectLabel(title: "Prove", color: "#123456")
+        let a = Project(name: "A", labelID: label.id), b = Project(name: "A")
+        let past = [sheet(a, 2025, 11, []), sheet(a, 2026, 2, []), sheet(b, 2025, 1, [])]
+        let pm = install([a, b], past: past, labels: [label])
+        func opening(_ id: UUID?) -> ProjectListOpening? { ProjectListOpening(pm.library, selection: id) }
+        XCTAssertNil(opening(nil))
+        XCTAssertNil(opening(UUID()))
+        pm.setPreference(\.hiddenCurrentLabelIDs, [label.id])
+        XCTAssertNil(opening(a.id))
+        XCTAssertEqual(opening(b.id)?.projectID, b.id)
+        XCTAssertEqual(opening(past[0].id)?.projectID, past[0].id)
+        pm.setPreference(\.selectedBackupYears, [2025])
+        XCTAssertNil(opening(past[1].id))
+        XCTAssertNotNil(opening(past[0].id))
+        pm.setPreference(\.hiddenBackupLabelIDs, [label.id])
+        XCTAssertNil(opening(past[0].id))
+        XCTAssertNotNil(opening(past[2].id))
+        pm.setPreference(\.pastMonthsVisible, false)
+        XCTAssertNil(opening(past[2].id))
+        XCTAssertNotNil(opening(b.id))
+    }
+
+    func testOpenAtSelectionDefaultOldBackupRestartAndExport() throws {
+        let id = UUID()
+        let old = """
+        {"projects":[{"id":"\(id)","name":"Excel","noteRows":[]}],"backupProjects":[],"labels":[],
+         "groupPastByProject":false,"numericMonthTitles":true,"allowCollapsing":false}
+        """
+        let pm = open()
+        XCTAssertTrue(pm.importLibrary(try JSONDecoder().decode(ProjectLibrary.self, from: Data(old.utf8))))
+        XCTAssertTrue(pm.preferences.opensAtSelection)
+        XCTAssertNotNil(ProjectListOpening(pm.library, selection: id))
+        pm.setPreference(\.openAtSelection, false)
+        let restored = open()
+        XCTAssertFalse(restored.preferences.opensAtSelection)
+        XCTAssertNil(ProjectListOpening(restored.library, selection: id))
+        XCTAssertEqual(restored.currentID, id)
+        let exported = try ProjectLibrary.importFile(pm.getExportURL(directory: root))
+        XCTAssertEqual(exported, restored.library)
+        XCTAssertFalse(exported.preferences.opensAtSelection)
+        XCTAssertFalse(exported.preferences.groupsPast)
+        XCTAssertEqual(exported.preferences.monthFormat, .numeric)
+        pm.setPreference(\.openAtSelection, true)
+        XCTAssertTrue(open().preferences.opensAtSelection)
+        XCTAssertTrue(pm.importLibrary(exported))
+        XCTAssertFalse(open().preferences.opensAtSelection)
+    }
+
+    func testMergeSuggestsDistinctNamesWithoutMonthSuffixOrDisambiguation() {
+        let title = "Excel (creazione e gestione)"
+        let inputs = [title + " - Maggio 25", title + " Aprile 2025",
+                      title + " - Mar 25", title + " - 02/25",
+                      "  EXCEL (creazione   e gestione)  ", "Video · HD",
+                      "Video · HD - Settembre 2024", "Prove - 13/25", "  "]
+        let named = Project(name: "Cinema - Mag 25")
+        let sources = inputs.map { Project(name: $0) } + [sheet(named, 2025, 9, []), sheet(named, 2025, 10, [])]
+        let list = MergeDestinations(sources: sources, options: [], homeIDs: [])
+        XCTAssertEqual(list.suggestions, [title, "Video · HD", "Prove - 13/25", "Cinema - Mag 25"])
+        XCTAssertTrue(list.matchingIDs.isEmpty)
+        XCTAssertNil(list.existing(title))
+        XCTAssertEqual(sources.first?.projectName, title + " - Maggio 25")
+    }
+
+    func testMergeRanksNamesakesInEachListButNeverChoosesOrLinksThem() throws {
+        let label = ProjectLabel(title: "Studio", color: "#123456")
+        let other = Project(name: "Excel")
+        let a = Project(name: "Alfa", labelID: label.id), b = Project(name: "Beta", labelID: label.id)
+        let excel = Project(name: "Excel", labelID: label.id), twin = Project(name: "EXCEL", labelID: label.id)
+        let linked = Project(name: "Produzione", labelID: label.id)
+        let graphic = Project(name: "Arte grafica", labelID: label.id)
+        let old = Project(name: "Excel - Marzo 25", noteRows: [row("04/03/25")], labelID: label.id)
+        let otherName = Project(name: "Arte   Grafica Aprile 25", noteRows: [row("05/04/25")], labelID: label.id)
+        let stored = [sheet(a, 2026, 7, []), sheet(linked, 2025, 8, []), sheet(twin, 2024, 3, []),
+                      sheet(graphic, 2026, 5, []), sheet(twin, 2026, 6, []), sheet(excel, 2026, 6, [])]
+        let pm = install([a, other, b, excel], past: [old, otherName] + stored, labels: [label])
+        let original = pm.library
+        let selected = MergeChoice(sources: [old.id, otherName.id])
+        let targets = MergeReview.targets(original, label: label.id, excluding: selected.sources)
+        let list = MergeDestinations(sources: [old, otherName], options: targets, homeIDs: Set(pm.projects.map(\.id)))
+        XCTAssertEqual(list.home.map(\.id), [excel.id, a.id, b.id])
+        XCTAssertEqual(list.archived.map(\.id), [stored[2].id, stored[3].id, stored[1].id])
+        XCTAssertEqual(list.matchingIDs, [excel.id, stored[2].id, stored[3].id])
+        XCTAssertEqual(list.existing("  EXCEL ")?.id, excel.id)
+        XCTAssertEqual(list.existing("arte grafica")?.id, stored[3].id)
+        XCTAssertNotNil(list.displayNames[excel.id])
+        XCTAssertNotNil(list.displayNames[twin.id])
+        XCTAssertNil(list.existing("Excel 2"))
+        XCTAssertNil(selected.target)
+        XCTAssertFalse(MergeReview(selected, in: original, now: day(2026, 12, 12)).ready)
+        XCTAssertEqual(pm.library, original)
+    }
+
+    func testSuggestionForSelectedSeriesExcludesItsOtherMonthsAndHome() {
+        let first = Project(name: "Excel"), unrelated = Project(name: "Excel 2")
+        let notes = [sheet(first, 2025, 1, []), sheet(first, 2025, 2, [])]
+        let pm = install([first, unrelated], past: notes)
+        let options = MergeReview.targets(pm.library, label: nil, excluding: [notes[1].id])
+        let list = MergeDestinations(sources: [notes[1]], options: options, homeIDs: Set(pm.projects.map(\.id)))
+        XCTAssertEqual(list.home, [unrelated])
+        XCTAssertTrue(list.archived.isEmpty)
+        XCTAssertTrue(list.matchingIDs.isEmpty)
+        XCTAssertEqual(list.suggestions, ["Excel"])
+        XCTAssertNil(list.existing("Excel"))
+    }
+
+    func testThreeExcelMonthsOneSuggestedNameNewAndExistingDestinationUndo() throws {
+        let title = "Excel (creazione e gestione)"
+        let a = Project(name: title + " - Maggio 25", noteRows: [row("14/05/25", "10:00-11:30")])
+        let b = Project(name: title + " Aprile 25", noteRows: [row("09/04/25")])
+        let c = Project(name: title + " - Marzo 2025", noteRows: [row("10/03/25")])
+        let old = [a, b, c]
+        let pm = install([], past: old)
+        let now = day(2026, 12, 7)
+        let original = pm.library
+        let suggestions = MergeDestinations(sources: old, options: [], homeIDs: [])
+        XCTAssertEqual(suggestions.suggestions, [title])
+        var choice = MergeChoice(sources: Set(old.map(\.id)), name: try XCTUnwrap(suggestions.suggestions.first))
+        XCTAssertTrue(pm.unite(choice, comparedTo: original, now: now))
+        let grouped = outline(open())
+        XCTAssertEqual(grouped.families.count, 1)
+        XCTAssertEqual(grouped.families.first?.name, title)
+        XCTAssertEqual(grouped.families.first?.notes.compactMap(\.archiveMonth), [5, 4, 3])
+        XCTAssertEqual(pm.backupProjects.flatMap(\.noteRows), old.reversed().flatMap(\.noteRows))
+        XCTAssertTrue(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
+        XCTAssertEqual(pm.library, original)
+        XCTAssertTrue(pm.addProject(name: title))
+        choice.name = "  EXCEL  (creazione e gestione) "
+        XCTAssertFalse(pm.unite(choice, comparedTo: pm.library, now: now))
+        choice.target = pm.currentID
+        XCTAssertTrue(pm.unite(choice, comparedTo: pm.library, now: now))
+        XCTAssertEqual(Set(open().backupProjects.compactMap(\.seriesID)), [try XCTUnwrap(pm.currentID)])
+        XCTAssertEqual(open().backupProjects.reduce(0) { $0 + $1.totalProjectMinutes }, 210)
+    }
+}

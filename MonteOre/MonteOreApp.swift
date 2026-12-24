@@ -1162,6 +1162,7 @@ struct StoreError: LocalizedError {
 struct ProjectPreferences: Codable, Equatable {
     var lockedLabelID: UUID?
     var lockedBackupLabelID: UUID?
+    var openAtSelection: Bool?
     var showLocks: Bool?
     var allowCollapsing: Bool?
     var automaticPastOrder: Bool?
@@ -1173,6 +1174,7 @@ struct ProjectPreferences: Codable, Equatable {
     // quei file e conserva anche la posizione dei gruppi rimasti con un mese.
     var pastFamilyOrder: [UUID]?
     var pastMonthOrder: [UUID]?
+    var opensAtSelection: Bool { openAtSelection ?? true }
     var locksVisible: Bool { showLocks ?? true }
     var groupsCanCollapse: Bool { allowCollapsing ?? true }
     var sortsPast: Bool { automaticPastOrder ?? true }
@@ -1317,7 +1319,7 @@ struct ProjectLibrary: Codable, Equatable {
 
     // La condivisione JSON mantiene le vecchie chiavi al primo livello.
     enum CodingKeys: String, CodingKey {
-        case projects, backupProjects, labels, lockedLabelID, lockedBackupLabelID
+        case projects, backupProjects, labels, lockedLabelID, lockedBackupLabelID, openAtSelection
         case pastMonthsVisible, selectedBackupYears, visibleBackupLabelIDs, visibleCurrentLabelIDs
         case hiddenBackupLabelIDs, hiddenCurrentLabelIDs
         case collapsedCurrentLabelIDs, collapsedBackupLabelIDs, cycleIncludesCollapsedLabels
@@ -1332,6 +1334,7 @@ struct ProjectLibrary: Codable, Equatable {
         labels = try c.decode([ProjectLabel].self, forKey: .labels)
         preferences.lockedLabelID = try c.decodeIfPresent(UUID.self, forKey: .lockedLabelID)
         preferences.lockedBackupLabelID = try c.decodeIfPresent(UUID.self, forKey: .lockedBackupLabelID)
+        preferences.openAtSelection = try c.decodeIfPresent(Bool.self, forKey: .openAtSelection)
         preferences.pastMonthsVisible = try c.decodeIfPresent(Bool.self, forKey: .pastMonthsVisible) ?? true
         preferences.selectedBackupYears = try c.decodeIfPresent(Set<Int>.self, forKey: .selectedBackupYears) ?? []
         func hidden(_ key: CodingKeys, legacy: CodingKeys) throws -> Set<UUID> {
@@ -1470,6 +1473,30 @@ struct ProjectLibrary: Codable, Equatable {
         guard preferences.locksVisible, includesInCycle(label, backup: backup) else { return false }
         return (backup ? backupProjects : projects).contains {
             $0.labelID == label && isVisible($0, backup: backup)
+        }
+    }
+}
+
+// Aprire Gestione Progetti non deve modificare i filtri né salvare come
+// espansi i gruppi che servono soltanto per raggiungere la nota selezionata.
+struct ProjectListOpening {
+    let projectID: UUID
+    let backup: Bool
+    var revealLabel: UUID?
+    var revealFamily: UUID?
+
+    init?(_ library: ProjectLibrary, selection: UUID?) {
+        let prefs = library.preferences
+        guard prefs.opensAtSelection, let selection, let project = library.item(selection) else { return nil }
+        backup = library.backupProjects.contains { $0.id == selection }
+        guard library.isVisible(project, backup: backup) else { return nil }
+        projectID = selection
+        let collapsed = backup ? prefs.collapsedBackupLabelIDs : prefs.collapsedCurrentLabelIDs
+        if prefs.groupsCanCollapse, let label = project.labelID, collapsed.contains(label) {
+            revealLabel = label
+        }
+        if backup, prefs.groupsPast, prefs.expandedPastFamilies?.contains(project.familyID) != true {
+            revealFamily = project.familyID
         }
     }
 }
@@ -2365,6 +2392,74 @@ struct MergeChoice: Equatable {
     var confirmed: Set<NoteMonth> = []
 }
 
+// I nomi servono per i suggerimenti e il controllo dei doppioni.
+// Una destinazione esistente si sceglie sempre per ID.
+struct MergeDestinations {
+    let suggestions: [String]
+    let home: [Project]
+    let archived: [Project]
+    let matchingIDs: Set<UUID>
+    let displayNames: [UUID: String]
+    private let homeByName: [String: UUID]
+    private let archiveByName: [String: UUID]
+
+    private static func key(_ name: String) -> String {
+        name.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
+    static func nameInUse(_ name: String, among options: [Project]) -> Bool {
+        let candidate = key(name)
+        return !candidate.isEmpty && options.contains { key($0.projectName) == candidate }
+    }
+
+    private static func sourceName(_ project: Project) -> String {
+        let name = project.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard project.period == nil, project.seriesID == nil else { return name }
+        let baseName = project.archiveSortName
+        if baseName != project.projectName { return baseName }
+        // Anche una vecchia nota rinominata a mano può contenere " - Mag 25"
+        // o " - 05/25". Non troncare mai il nome reale di una Storia.
+        guard let dash = name.range(of: " - ", options: .backwards) else { return name }
+        let suffix = name[dash.upperBound...].lowercased()
+        let parts = suffix.split(separator: suffix.contains("/") ? "/" : " ", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[1].count == 2, parts[1].allSatisfy(\.isNumber) else { return name }
+        let isMonth = suffix.contains("/")
+            ? parts[0].count == 2 && parts[0].allSatisfy(\.isNumber) && (1...12).contains(Int(parts[0]) ?? 0)
+            : NoteMonth.names.contains { $0.lowercased().prefix(3) == parts[0] }
+        let base = name[..<dash.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return isMonth && !base.isEmpty ? base : name
+    }
+
+    init(sources: [Project], options: [Project], homeIDs: Set<UUID>) {
+        var keys = Set<String>()
+        suggestions = sources.compactMap { project in
+            let name = Self.sourceName(project)
+            return !name.isEmpty && keys.insert(Self.key(name)).inserted ? name : nil
+        }
+        let matches = Set(options.filter { keys.contains(Self.key($0.projectName)) }.map(\.id))
+        matchingIDs = matches
+        displayNames = Project.choiceNames(in: options)
+        let ranked = options.filter { matches.contains($0.id) } + options.filter { !matches.contains($0.id) }
+        home = ranked.filter { homeIDs.contains($0.id) }
+        archived = ranked.filter { !homeIDs.contains($0.id) }
+        func firstByName(_ items: [Project]) -> [String: UUID] {
+            Dictionary(items.map { (Self.key($0.projectName), $0.id) }, uniquingKeysWith: { first, _ in first })
+        }
+        homeByName = firstByName(home)
+        archiveByName = firstByName(archived)
+    }
+
+    func existing(_ name: String) -> (id: UUID, caption: String)? {
+        let key = Self.key(name)
+        guard !key.isEmpty else { return nil }
+        if let id = homeByName[key] {
+            return (id, archiveByName[key] == nil ? "Vedi in Home" : "Già in Home e in archivio")
+        }
+        if let id = archiveByName[key] { return (id, "Vedi in archivio") }
+        return nil
+    }
+}
+
 struct MergeReview {
     struct Line: Identifiable {
         let source: Project
@@ -2425,7 +2520,7 @@ struct MergeReview {
         } else {
             title = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { problem = "Inserisci il nome del progetto."; return }
-            if options.contains(where: { $0.projectName.localizedCaseInsensitiveCompare(title) == .orderedSame }) {
+            if MergeDestinations.nameInUse(title, among: options) {
                 problem = "Il progetto esiste: selezionalo tra le destinazioni."; return
             }
         }
@@ -3532,13 +3627,14 @@ private struct ArchiveHeader: View {
     let expanded: Bool
     let searching: Bool
     @ObservedObject var manager: ProjectManager
+    let toggle: () -> Void
     @State private var assignLabel = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let running = family.notes.contains { manager.isProjectRunning($0) }
         Button {
-            if !searching { manager.togglePastFamily(family.id) }
+            if !searching { toggle() }
         } label: {
             HStack(spacing: 7) {
                 Text(family.name).fontWeight(.medium).multilineTextAlignment(.leading)
@@ -3585,6 +3681,7 @@ struct ProjectRowView: View {
 
     var body: some View {
         let running = projectManager.isProjectRunning(project)
+        let selected = projectManager.preferences.opensAtSelection && projectManager.currentID == project.id
 
         HStack(spacing: 0) {
             Button(action: {
@@ -3596,12 +3693,20 @@ struct ProjectRowView: View {
             }) {
                 HStack {
                     if nested {
-                        let month = project.legacyPeriod
-                        Text(month?.formatted(projectManager.preferences.monthFormat) ?? project.projectName)
-                            .accessibilityLabel(project.displayName)
-                        Spacer(minLength: 4)
-                        Text(project.totalProjectTimeString).monospacedDigit().font(.subheadline)
-                            .foregroundStyle(running ? Color.black : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if selected {
+                                Text(project.projectName).font(.caption.weight(.semibold))
+                                    .multilineTextAlignment(.leading).accessibilityHidden(true)
+                            }
+                            HStack {
+                                let month = project.legacyPeriod
+                                Text(month?.formatted(projectManager.preferences.monthFormat) ?? project.projectName)
+                                    .accessibilityLabel(project.displayName)
+                                Spacer(minLength: 4)
+                                Text(project.totalProjectTimeString).monospacedDigit().font(.subheadline)
+                                    .foregroundStyle(running ? Color.black : Color.secondary)
+                            }
+                        }
                     } else if isBackupRow, let month = project.titleMonth {
                         MonthlyTitle(name: project.archiveSortName, month: month,
                                      format: projectManager.preferences.monthFormat)
@@ -3616,6 +3721,7 @@ struct ProjectRowView: View {
                 .contentShape(Rectangle())
             }
             .disabled(projectManager.lock(backup: isBackupRow).map { $0 != project.labelID } ?? false)
+            .accessibilityAddTraits(selected ? .isSelected : [])
             .buttonStyle(PlainButtonStyle())
             .contentShape(Rectangle())
 
@@ -3639,11 +3745,13 @@ struct ProjectRowView: View {
                 .contentShape(Rectangle())
             }
         }
-        .background(
-            running
-            ? Color.yellow
-            : (isHighlighted ? Color.gray.opacity(0.3) : Color.clear)
-        )
+        .background(running ? Color.yellow : (isHighlighted ? Color.gray.opacity(0.3) : Color.clear))
+        .background(selected ? Color.blue.opacity(0.09) : Color.clear)
+        .overlay(alignment: .leading) {
+            if selected {
+                Capsule().fill(Color.blue).frame(width: 3).padding(.vertical, 8)
+            }
+        }
         .sheet(isPresented: $showSheet) {
             if editingProjects {
                 CombinedProjectEditSheet(
@@ -4718,10 +4826,11 @@ struct ComeFunzionaSheetView: View {
                         
                         Text("""
                         • I Progetti Correnti rappresentano i percorsi che attraversi ogni giorno, le Mensilità Passate i ricordi rievocati davanti al focolare d'un rifugio.
-                        • In Gestione Progetti trovi i progetti correnti e quelli archiviati nelle Mensilità Passate.
+                        • In Gestione Progetti trovi i progetti correnti e quelli archiviati nelle Mensilità Passate. Con «Apri Gestione Progetti sul progetto selezionato» trovi la nota della Home evidenziata in blu. Le frecce chiuse si aprono solo per questa visita; anni ed etichette nascosti rimangono esclusi.
                         • Un progetto ha un solo nome e al massimo un’etichetta. Rinomina e cambio etichetta valgono per tutte le mensilità collegate. Elimina rimuove solo la nota scelta.
                         • Progetti omonimi possono avere Storie separate: rinominare non li collega. In «Riunisci progetti» seleziona le note della stessa etichetta e scegli il progetto esistente in Home. Se Storia trova archivi omonimi indipendenti, puoi controllarli anche da lì. Verifica le date nell’anteprima: puoi correggere o escludere singole righe, nessun orario viene eliminato automaticamente.
-                        • In «Riunisci progetti», «Indipendente» indica una nota senza collegamenti, «In Home» un progetto presente anche tra i correnti, «Solo archivio» una Storia senza progetto corrente. Scegli una destinazione esistente o «Nuovo progetto».
+                        • In «Riunisci progetti», «Indipendente» indica una nota senza collegamenti, «In Home» un progetto presente anche tra i correnti, «Solo archivio» una Storia senza progetto corrente. La prima spunta disabilita le altre etichette senza spostarle. Togli tutte le spunte per cambiare etichetta.
+                        • Gli omonimi sono in cima a ciascun elenco, con «Stesso nome». Sotto «Nuovo progetto» tocca un nome per inserirlo senza riscriverlo. Se è già in uso, il suggerimento porta al progetto esistente. Solo la conferma dopo l’anteprima sposta le righe.
                         • Con «Raggruppa per progetto» tocca il nome per aprire o chiudere le mensilità. Un mese singolo si apre direttamente. La ricerca apre temporaneamente i gruppi, mentre la freccia gialla scorre anche i mesi nei progetti chiusi.
                         • In Modifica puoi trascinare un progetto intero o i mesi al suo interno. Disattiva «Raggruppa per progetto» per alternare liberamente le note di progetti diversi. I due ordini manuali restano salvati separatamente. Il primo trascinamento disattiva l’ordine automatico, per etichetta e progetto dal mese più recente.
                         • Dall’ingranaggio scegli lo stesso formato per tutti i titoli (Novembre 2026, Nov 26 o 11/26), nascondi la sezione passata o i lucchetti e scegli se mantenere le etichette aperte.
@@ -6741,6 +6850,7 @@ private struct MergeProjectsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var original: ProjectLibrary
     @State private var choice = MergeChoice()
+    @FocusState private var editingName: Bool
     @State private var expanded: Set<UUID> = []
     @State private var creating = false
     @State private var step = 0
@@ -6760,9 +6870,8 @@ private struct MergeProjectsSheet: View {
     }
 
     private var sources: [Project] { original.backupProjects.filter { choice.sources.contains($0.id) } }
-    private var label: UUID? { sources.first?.labelID }
     private var options: [Project] {
-        MergeReview.targets(original, label: label, excluding: choice.sources)
+        MergeReview.targets(original, label: sources.first?.labelID, excluding: choice.sources)
     }
     private var dirty: Bool { saved == nil && !choice.sources.isEmpty }
 
@@ -6891,25 +7000,32 @@ private struct MergeProjectsSheet: View {
 
     private var sourceList: some View {
         let home = Set(original.projects.map(\.id))
-        let all = ArchiveFamily.grouped(original.orderedArchives)
+        let ordered = original.orderedArchives
+        let all = ArchiveFamily.grouped(ordered)
         let linked = all.filter { $0.link(home: home) != .independent }
         let groups = Dictionary(grouping: all.filter { $0.link(home: home) == .independent } + linked,
                                 by: { $0.notes.first?.labelID })
-        let names = Project.choiceNames(in: original.orderedArchives)
+        let names = Project.choiceNames(in: ordered)
         let picked = sources.first
         let linkedSelection = linked.contains { group in group.notes.contains { choice.sources.contains($0.id) } }
         return List {
             Text("Scegli una o più note passate della stessa etichetta. Verificherai le righe prima di salvarle.")
                 .font(.subheadline).foregroundStyle(.secondary)
             ForEach([nil] + original.labels.map { Optional($0.id) }, id: \.self) { id in
-                if let group = groups[id], picked == nil || picked?.labelID == id {
+                if let group = groups[id] {
                     let item = original.labels.first { $0.id == id }
+                    // Non rimuovere le sezioni sopra la riga appena toccata.
+                    // Anche «Senza etichetta» è una selezione, distinta da nessuna spunta.
+                    let allowed = picked == nil || picked?.labelID == id
                     Section {
                         ForEach(group) { family in
                             sourceFamily(family, link: family.link(home: home), name: names[family.id])
+                                .disabled(!allowed)
+                                .opacity(allowed ? 1 : 0.65)
                         }
                     } header: {
                         HStack { LabelDot(label: item); Text(item?.title ?? "Senza etichetta") }
+                            .opacity(allowed ? 1 : 0.4)
                     }
                 }
             }
@@ -6924,71 +7040,143 @@ private struct MergeProjectsSheet: View {
         }
     }
 
-    @ViewBuilder private func destinationSection(_ title: String, projects: [Project], names: [UUID: String]) -> some View {
+    @ViewBuilder private func destinationSection(_ title: String, projects: [Project], list: MergeDestinations) -> some View {
         if !projects.isEmpty {
             Section(title) {
                 ForEach(projects) { target in
+                    let suggested = list.matchingIDs.contains(target.id)
                     Button {
                         creating = false
                         choice.target = target.id
                         choice.confirmed.removeAll()
                     } label: {
-                        HStack {
+                        HStack(spacing: 10) {
                             check(choice.target == target.id)
-                            if let name = names[target.familyID] {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(name)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(list.displayNames[target.familyID] ?? target.projectName)
+                                    .fontWeight(suggested ? .semibold : .regular)
+                                    .multilineTextAlignment(.leading)
+                                if list.displayNames[target.familyID] != nil {
                                     Text("\(target.noteRows.last?.giorno ?? "Nessuna data") · \(target.totalProjectTimeString)")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
-                            } else { Text(target.projectName) }
-                            Spacer()
+                                if suggested {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "equal.circle").accessibilityHidden(true)
+                                        Text("Stesso nome")
+                                    }
+                                    .font(.caption.weight(.medium)).foregroundStyle(.blue)
+                                }
+                            }
+                            Spacer(minLength: 0)
                         }.frame(minHeight: 38).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }
+                    .buttonStyle(.plain)
+                    .id(target.id)
                 }
+            }
+        }
+    }
+
+    private func startCreating(_ proxy: ScrollViewProxy, name: String? = nil) {
+        creating = true
+        choice.target = nil
+        choice.confirmed.removeAll()
+        if let name { choice.name = name }
+        DispatchQueue.main.async { proxy.scrollTo("newProjectName", anchor: .center) }
+    }
+
+    private func showExisting(_ id: UUID, proxy: ScrollViewProxy) {
+        editingName = false
+        creating = false
+        choice.target = nil
+        choice.confirmed.removeAll()
+        withAnimation { proxy.scrollTo(id, anchor: .center) }
+    }
+
+    private func newProjectSection(_ list: MergeDestinations, proxy: ScrollViewProxy) -> some View {
+        Section {
+            Button { startCreating(proxy) } label: {
+                HStack {
+                    check(creating)
+                    Text("Nuovo progetto")
+                    Spacer()
+                    Image(systemName: creating ? "chevron.down" : "chevron.right").font(.caption.bold())
+                }.frame(minHeight: 38).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if creating {
+                TextField("Nome del progetto", text: $choice.name)
+                    .focused($editingName)
+                    .submitLabel(.done)
+                    .onSubmit { editingName = false }
+                    .onChange(of: choice.name) { _, _ in choice.confirmed.removeAll() }
+                    .id("newProjectName")
+            }
+            ForEach(list.suggestions, id: \.self) { name in
+                let existing = list.existing(name)
+                Button {
+                    if let existing { showExisting(existing.id, proxy: proxy) }
+                    else { startCreating(proxy, name: name) }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: existing == nil ? "arrow.up.left" : "arrow.up")
+                            .font(.footnote.bold()).frame(width: 20).foregroundStyle(.blue).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(name).multilineTextAlignment(.leading).foregroundStyle(.blue)
+                            if let existing {
+                                Text(existing.caption).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 36).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                .accessibilityHint(existing != nil ? "Vai ai progetti omonimi" : "Usa come nome del nuovo progetto")
             }
         }
     }
 
     private var destinationList: some View {
         let options = self.options
-        let home = Set(original.projects.map(\.id))
-        let names = Project.choiceNames(in: options)
+        let list = MergeDestinations(sources: sources, options: options, homeIDs: Set(original.projects.map(\.id)))
         let name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let duplicate = options.contains { $0.projectName.localizedCaseInsensitiveCompare(name) == .orderedSame }
-        return List {
-            destinationSection("Progetti in Home", projects: options.filter { home.contains($0.id) }, names: names)
-            destinationSection("Solo in archivio", projects: options.filter { !home.contains($0.id) }, names: names)
-            Section {
-                Button {
-                    creating = true
-                    choice.target = nil
-                    choice.confirmed.removeAll()
-                } label: {
-                    HStack {
-                        check(creating)
-                        Text("Nuovo progetto")
-                        Spacer()
-                        Image(systemName: creating ? "chevron.down" : "chevron.right").font(.caption.bold())
-                    }.frame(minHeight: 38).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                if creating {
-                    TextField("Nome del progetto", text: $choice.name)
-                        .onChange(of: choice.name) { _, _ in choice.confirmed.removeAll() }
-                    if duplicate {
-                        Text("Nome già in uso. Scegli il progetto qui sopra.").foregroundStyle(.orange).font(.footnote)
+        let duplicate = creating ? list.existing(name) : nil
+        let blocked = choice.target == nil && (!creating || name.isEmpty)
+        return ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                List {
+                    destinationSection("Progetti in Home", projects: list.home, list: list)
+                    destinationSection("Solo in archivio", projects: list.archived, list: list)
+                    newProjectSection(list, proxy: proxy)
+                }
+                .scrollDismissesKeyboard(.immediately)
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    if editingName { proxy.scrollTo("newProjectName", anchor: .center) }
+                }
+                // Una sola azione ad altezza costante: la tastiera non deve
+                // coprire il campo quando l'ultima lettera completa un omonimo.
+                Group {
+                    if let duplicate {
+                        Button { showExisting(duplicate.id, proxy: proxy) } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                Text("Nome già in uso. Vedi progetto").font(.subheadline.weight(.semibold))
+                                Image(systemName: "arrow.up").font(.caption.bold())
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                        }
+                    } else {
+                        Button { now = Date(); step = 2 } label: {
+                            Text("Anteprima").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+                                .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+                        }.disabled(blocked).opacity(blocked ? 0.45 : 1)
                     }
                 }
+                .padding(.horizontal, 18).padding(.vertical, 10)
             }
-        }
-        .scrollDismissesKeyboard(.immediately)
-        .safeAreaInset(edge: .bottom) {
-            let blocked = choice.target == nil && (!creating || name.isEmpty || duplicate)
-            Button { now = Date(); step = 2 } label: {
-                Text("Anteprima").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
-                    .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
-            }.padding(.horizontal, 18).padding(.vertical, 10)
-                .disabled(blocked).opacity(blocked ? 0.45 : 1)
+            .background(Color(uiColor: .systemGroupedBackground))
         }
     }
     private func preview(_ review: MergeReview) -> some View {
@@ -7270,6 +7458,10 @@ struct SettingsSheetView: View {
         NavigationStack {
             List {
                 let prefs = projectManager.preferences
+                setting("Apri Gestione Progetti sul progetto selezionato", accessibility: "Apri sul progetto selezionato",
+                        enabled: prefs.opensAtSelection) {
+                    projectManager.setPreference(\.openAtSelection, !prefs.opensAtSelection)
+                }
                 setting("Mostra lucchetti", accessibility: "Mostra lucchetti", enabled: prefs.locksVisible) {
                     projectManager.setPreference(\.showLocks, !prefs.locksVisible)
                 }
@@ -7428,6 +7620,13 @@ private extension View {
 
 struct ProjectManagerView: View {
     @ObservedObject var projectManager: ProjectManager
+    @State private var opening: ProjectListOpening?
+    @State private var didPosition = false
+
+    init(projectManager: ProjectManager) {
+        self.projectManager = projectManager
+        _opening = State(initialValue: ProjectListOpening(projectManager.library, selection: projectManager.currentID))
+    }
 
     @State private var newProjectName = ""
     @State private var nameInUse = false
@@ -7474,11 +7673,16 @@ struct ProjectManagerView: View {
     }
     @FocusState private var isSearchFocused: Bool
 
+    private var expandedFamilies: Set<UUID> {
+        var ids = projectManager.preferences.expandedPastFamilies ?? []
+        if let id = opening?.revealFamily { ids.insert(id) }
+        return ids
+    }
+
     @ViewBuilder
     private func projectRows(_ group: [Project], backup: Bool) -> some View {
         if backup && projectManager.preferences.groupsPast {
-            let outline = ArchiveOutline(group, expanded: projectManager.preferences.expandedPastFamilies ?? [],
-                                         searching: isSearching)
+            let outline = ArchiveOutline(group, expanded: expandedFamilies, searching: isSearching)
             ForEach(outline.rows) { row in
                 Group {
                     if let note = row.note {
@@ -7486,9 +7690,13 @@ struct ProjectManagerView: View {
                                        editingProjects: editingProjects, nested: row.nested)
                     } else {
                         ArchiveHeader(family: row.family, expanded: row.expanded, searching: isSearching,
-                                      manager: projectManager)
+                                      manager: projectManager) {
+                            if opening?.revealFamily == row.family.id { opening?.revealFamily = nil }
+                            else { projectManager.togglePastFamily(row.family.id) }
+                        }
                     }
                 }
+                .id(row.id)
                 .moveDisabled(!row.nested && outline.families.count < 2)
             }
             .onMove { indices, offset in
@@ -7508,6 +7716,7 @@ struct ProjectManagerView: View {
             ForEach(group) { item in
                 ProjectRowView(project: item, isBackupRow: backup,
                                projectManager: projectManager, editingProjects: editingProjects)
+                    .id(ArchiveOutline.Row.ID.note(item.id))
             }
             .onMove { indices, offset in
                 projectManager.moveProjects(group, backup: backup, indices: indices, offset: offset)
@@ -7531,12 +7740,14 @@ struct ProjectManagerView: View {
                     let group = groups[label.id] ?? []
                     let visibleEmptyLabel = !backup && !isSearching && !hidden.contains(label.id)
                     if !group.isEmpty || visibleEmptyLabel {
-                        let collapsed = prefs.groupsCanCollapse && !isSearching && prefs[keyPath: collapseKey].contains(label.id)
+                        let revealed = opening?.backup == backup && opening?.revealLabel == label.id
+                        let collapsed = prefs.groupsCanCollapse && !isSearching && !revealed && prefs[keyPath: collapseKey].contains(label.id)
                         LabelHeaderView(
                             label: label, projectManager: projectManager, isBackup: backup,
                             onCreateWithLabel: backup ? nil : { createProjectWithLabel = label },
                             isCollapsed: collapsed,
                             onToggleCollapse: isSearching ? nil : {
+                                if revealed { opening?.revealLabel = nil; return }
                                 var ids = prefs[keyPath: collapseKey]
                                 if collapsed { ids.remove(label.id) } else { ids.insert(label.id) }
                                 projectManager.setPreference(collapseKey, ids)
@@ -7623,12 +7834,21 @@ struct ProjectManagerView: View {
         NavigationStack {
             VStack {
                 if showSearch { searchBar }
-                List {
-                    section(backup: false)
-                    if projectManager.preferences.pastMonthsVisible { section(backup: true) }
+                ScrollViewReader { proxy in
+                    List {
+                        section(backup: false)
+                        if projectManager.preferences.pastMonthsVisible { section(backup: true) }
+                    }
+                    .listStyle(.plain)
+                    .environment(\.editMode, .constant(editingProjects ? .active : .inactive))
+                    .onAppear {
+                        guard !didPosition, let id = opening?.projectID else { return }
+                        didPosition = true
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(ArchiveOutline.Row.ID.note(id), anchor: .center)
+                        }
+                    }
                 }
-                .listStyle(.plain)
-                .environment(\.editMode, .constant(editingProjects ? .active : .inactive))
 
                 if !isSearchFocused {
                     // ───────────── CREAZIONE PROGETTO & ETICHETTE ─────────────
