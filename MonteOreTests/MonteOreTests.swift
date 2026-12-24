@@ -218,6 +218,7 @@ final class MonteOreTests: XCTestCase {
         data.backupProjects = ["A 25", "B 26", "C 25", "D 26"].map { Project(name: $0) }
         data.preferences.selectedBackupYears = [2026]
         XCTAssertTrue(pm.importLibrary(data))
+        pm.setPreference(\.groupPastByProject, false)
         pm.moveProjects(pm.displayedBackupProjects(), backup: true, indices: [1], offset: 0)
         XCTAssertEqual(open().backupProjects.map(\.name), ["A 25", "D 26", "C 25", "B 26"])
     }
@@ -1636,13 +1637,14 @@ final class MonteOreTests: XCTestCase {
         let expected = [4, 3, 0, 2, 1].map { notes[$0].id }
         XCTAssertEqual(pm.displayedBackupProjects().map(\.id), expected)
         XCTAssertEqual(pm.navigationProjects(backup: true).map(\.id), expected)
+        pm.setPreference(\.groupPastByProject, false)
         pm.moveProjects(Array(pm.displayedBackupProjects().prefix(4)), backup: true, indices: [3], offset: 1)
         XCTAssertFalse(open().preferences.sortsPast)
         XCTAssertEqual(open().displayedBackupProjects().map(\.id), [4, 2, 3, 0, 1].map { notes[$0].id })
         pm.setPreference(\.automaticPastOrder, true)
         XCTAssertEqual(open().displayedBackupProjects().map(\.id), expected)
         pm.setPreference(\.automaticPastOrder, false)
-        XCTAssertEqual(open().displayedBackupProjects().map(\.id), expected)
+        XCTAssertEqual(open().displayedBackupProjects().map(\.id), [4, 2, 3, 0, 1].map { notes[$0].id })
     }
 
     func testLegacySortDoesNotChangeTheFamily() {
@@ -2694,5 +2696,361 @@ final class MonteOreTests: XCTestCase {
         XCTAssertEqual(GoalProgress(confirmed: 9599, goal: 9600).percent, "99%")
         XCTAssertEqual(GoalProgress(confirmed: 9600, goal: 9600).percent, "100%")
         XCTAssertEqual(GoalProgress(confirmed: 9601, goal: 9600).percent, ">100%")
+    }
+}
+
+// MARK: - Archiviazione esplicita
+
+extension MonteOreTests {
+    func testClosedMonthsPreserveEmptyHomeIdentityLabelsReportsRowsAndUndo() throws {
+        let now = day(2026, 12, 24, 10)
+        let label = ProjectLabel(title: "Nascosta", color: "#058288", weeklyGoalMinutes: 45)
+        var estimated = NoteRow(giorno: "03/11/26", orari: "10:00-10:75", note: "A memoria")
+        estimated.recalled = true
+        estimated.reported = ReportStamp(day: day(2026, 11, 3), segments: estimated.segments)
+        let september = NoteRow(giorno: "20/09/25", orari: "22:30-25:00", note: "Tardi")
+        let older = row("01/11/26")
+        let project = Project(name: "Cinema", noteRows: [estimated, september], labelID: label.id)
+        let empty = Project(name: "Vuoto")
+        let unlabelled = Project(name: "Cinema", noteRows: [row("04/11/26", "")])
+        let existing = sheet(project, 2026, 11, [older])
+        let pm = install([empty, project, unlabelled], past: [existing], labels: [label])
+        pm.select(project)
+        pm.setPreference(\.reportProjectIDs, [project.id])
+        pm.setPreference(\.hiddenCurrentLabelIDs, [label.id])
+        pm.setPreference(\.pastMonthsVisible, false)
+        let before = pm.library
+        let plan = ClosedMonthsPlan(before, now: now)
+        XCTAssertEqual(plan.eligible.map(\.id), [project.id, unlabelled.id])
+        XCTAssertEqual(plan.eligible.first?.months.map(\.id), [202509, 202611])
+        XCTAssertEqual(plan.eligible.first?.existing.map(\.id), [202611])
+        XCTAssertFalse(plan.eligible[0].needsReview)
+        XCTAssertTrue(pm.archiveClosedMonths(plan, now: now), pm.operationError ?? "")
+        XCTAssertEqual(pm.currentID, project.id)
+        XCTAssertEqual(pm.projects.map(\.id), before.projects.map(\.id))
+        XCTAssertEqual(pm.projects.map(\.projectName), before.projects.map(\.projectName))
+        XCTAssertEqual(pm.projects.map(\.labelID), before.projects.map(\.labelID))
+        XCTAssertTrue(pm.projects.allSatisfy(\.noteRows.isEmpty))
+        XCTAssertEqual(pm.backupProjects.count, 3)
+        XCTAssertEqual(pm.library.item(existing.id)?.noteRows, [older, estimated])
+        let early = try XCTUnwrap(pm.library.archive(in: project.id, month: NoteMonth(day(2025,9,1))))
+        XCTAssertEqual(early.noteRows, [september])
+        XCTAssertEqual(pm.preferences.reportProjectIDs, [project.id, early.id, existing.id])
+        XCTAssertEqual(pm.library.archive(in: unlabelled.id, month: NoteMonth(day(2026,11,1)))?.noteRows, unlabelled.noteRows)
+        XCTAssertEqual(pm.preferences.hiddenCurrentLabelIDs, [label.id])
+        XCTAssertFalse(pm.preferences.pastMonthsVisible)
+        XCTAssertEqual(open().library, pm.library)
+        XCTAssertEqual(open().currentID, project.id)
+        XCTAssertTrue(ClosedMonthsPlan(pm.library, now: now).eligible.isEmpty)
+        let receipt = try XCTUnwrap(pm.lastBatch)
+        XCTAssertTrue(pm.undoBatch(receipt))
+        XCTAssertEqual(open().library, before)
+        XCTAssertEqual(pm.currentID, project.id)
+        XCTAssertFalse(pm.undoBatch(receipt))
+    }
+
+    func testClosedMonthsNeverSplitMixedOpenFutureUndatedOrPinnedProjects() {
+        let now = day(2026, 12, 24, 8)
+        var pinned = row("04/10/26")
+        pinned.keepInPlace = true
+        let excluded = [row("24/12/26"), row("01/01/27"), row("31/11/26"), row("15/08"),
+                        row(""), row("19/11/26", "05:00- 06:00-08:00"), row("22/10/26", "12:90-"),
+                        row("19/11/26", "22:00-01:30"), row("25/11/26", "testo"), pinned]
+        let mixed = excluded.enumerated().map {
+            Project(name: "Misto \($0.offset)", noteRows: [row("05/10/26"), $0.element])
+        }
+        let pm = install(mixed)
+        let before = pm.library
+        let plan = ClosedMonthsPlan(before, now: now)
+        XCTAssertTrue(plan.eligible.isEmpty)
+        XCTAssertEqual(plan.unchanged.map(\.project), mixed)
+        XCTAssertFalse(pm.archiveClosedMonths(plan, reviewed: Set(mixed.map(\.id)), now: now))
+        XCTAssertEqual(pm.library, before)
+        XCTAssertEqual(open().library, before)
+        XCTAssertNil(pm.lastBatch)
+    }
+
+    func testArchiveReviewIsPerProjectAndKeepsOverlappingRowsIntact() throws {
+        let now = day(2026, 12, 24, 8)
+        let a = Project(name: "A", noteRows: [row("10/10/26")])
+        let b = Project(name: "B", noteRows: [row("01/11/26", "00:20-00:50")])
+        let c = Project(name: "C", noteRows: [row("10/10/26")])
+        let r = a.noteRows[0]
+        let previous = sheet(a, 2026, 10, [r])
+        let night = sheet(b, 2026, 10, [row("31/10/26", "23:00-25:30")])
+        let pm = install([a,b,c], past: [previous, night])
+        let original = pm.library
+        let plan = ClosedMonthsPlan(original, now: now)
+        XCTAssertEqual(plan.eligible.map(\.needsReview), [true,true,false])
+        XCTAssertEqual(plan.selected(reviewed: []).map(\.id), [c.id])
+        XCTAssertTrue(pm.archiveClosedMonths(plan, reviewed: [a.id], now: now))
+        XCTAssertEqual(pm.library.item(b.id), b)
+        XCTAssertEqual(pm.library.item(night.id), night)
+        XCTAssertTrue(pm.library.item(a.id)?.noteRows.isEmpty == true)
+        XCTAssertTrue(pm.library.item(c.id)?.noteRows.isEmpty == true)
+        let finished = try XCTUnwrap(pm.library.item(previous.id))
+        XCTAssertEqual(finished.noteRows.map(\.orari), [r.orari, r.orari])
+        XCTAssertEqual(finished.totalProjectMinutes, r.totalMinutes * 2)
+        XCTAssertEqual(Set(finished.noteRows.map(\.id)).count, 2)
+        XCTAssertFalse(pm.archiveClosedMonths(plan, reviewed: [b.id], now: now))
+        XCTAssertTrue(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
+        XCTAssertEqual(original, open().library)
+    }
+
+    func testArchiveStalePreviewMonthChangeDiskErrorAndInterveningWrite() throws {
+        let now = day(2026, 12, 31, 23)
+        let a = Project(name: "Prova", noteRows: [row("04/10/26")])
+        let b = Project(name: "Altro", noteRows: [row("5/11/26")])
+        let pm = install([a,b])
+        let plan = ClosedMonthsPlan(pm.library, now: now)
+        XCTAssertFalse(pm.archiveClosedMonths(plan, now: now.addingTimeInterval(3600)))
+        XCTAssertTrue(pm.update(b) { $0.noteRows[0].note = "Revisione" })
+        XCTAssertFalse(pm.archiveClosedMonths(plan, now: now))
+        let next = ClosedMonthsPlan(pm.library, now: now)
+        XCTAssertTrue(pm.archiveClosedMonths(next, now: now))
+        let undo = try XCTUnwrap(pm.lastBatch)
+        XCTAssertTrue(pm.tapTimer(now: now))
+        let saved = pm.library
+        XCTAssertFalse(pm.undoBatch(undo))
+        XCTAssertEqual(open().library, saved)
+        XCTAssertTrue(pm.importLibrary(plan.original))
+        try blockCommit()
+        XCTAssertFalse(pm.archiveClosedMonths(plan, now: now))
+        XCTAssertEqual(pm.library, plan.original)
+        XCTAssertEqual(open().library, plan.original)
+        XCTAssertNil(pm.lastBatch)
+    }
+
+    func testQuickGestureBoundariesReturnToCenterAndCancellation() {
+        var g = PunchGesture()
+        XCTAssertEqual(g.finish(), .now)
+        XCTAssertEqual(g.finish(held: true), .quick)
+        XCTAssertNil(g.finish(cancelled: true))
+        g.update(x: 3, y: -7)
+        XCTAssertEqual(g.finish(), .now)
+        g.update(x: 2, y: -9)
+        XCTAssertNil(g.finish())
+        XCTAssertEqual(g.direction, .quick)
+        g.update(x: 1, y: -31.9)
+        XCTAssertNil(g.finish())
+        g.update(x: 0, y: -32)
+        XCTAssertEqual(g.finish(), .quick)
+        XCTAssertNil(g.finish(cancelled: true))
+        g.update(x: 1, y: 0)
+        XCTAssertNil(g.finish())
+        XCTAssertNil(g.finish(held: true))
+        g.update(x: 26, y: 32)
+        XCTAssertNil(g.finish())
+        g.update(x: 22, y: 400)
+        XCTAssertEqual(g.finish(), .memory)
+        XCTAssertEqual(g.follow, 14)
+        g.update(x: 0, y: 12)
+        XCTAssertNil(g.finish())
+        g.update(x: 80, y: 1)
+        XCTAssertNil(g.finish())
+    }
+
+    func testQuickUndoRestoresRolloverAndStopWithMergedRowsAndSeconds() throws {
+        let now = day(2026,12,24,16).addingTimeInterval(37)
+        let old = row("25/11/26")
+        let pm = install([Project(name: "A", noteRows: [old])])
+        let before = pm.library
+        let start = try XCTUnwrap(pm.delayedPunch(now: now))
+        let picked = now.addingTimeInterval(-15*60)
+        XCTAssertTrue(pm.applyDelayed(start, at: picked, now: now))
+        XCTAssertEqual(pm.lastBatch?.title, "Avviato alle 15:45")
+        XCTAssertEqual(pm.backupProjects.first?.noteRows, [old])
+        XCTAssertTrue(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
+        XCTAssertEqual(before, open().library)
+        XCTAssertTrue(pm.applyDelayed(start, at: picked, now: now))
+        XCTAssertTrue(pm.update(pm.projects[0]) { $0.noteRows.append(self.row("24/12/26")) })
+        let openRows = pm.library
+        let stop = try XCTUnwrap(pm.delayedPunch(now: now))
+        XCTAssertEqual(stop.wheelRange(now: now), picked...now)
+        XCTAssertEqual(stop.wheelSelection(picked, now: now), picked)
+        XCTAssertTrue(pm.applyDelayed(stop, at: now.addingTimeInterval(-300), now: now))
+        XCTAssertEqual(pm.lastBatch?.title, "Fermato alle 15:55")
+        XCTAssertEqual(pm.projects[0].noteRows.count, 1)
+        XCTAssertFalse(pm.applyDelayed(stop, at: now, now: now))
+        XCTAssertTrue(pm.undoBatch(try XCTUnwrap(pm.lastBatch)))
+        XCTAssertEqual(pm.library, openRows)
+        XCTAssertEqual(open().activeTimers(now: now).first?.id, stop.timer?.id)
+        XCTAssertEqual(pm.projects[0].noteRows.count, 2)
+    }
+
+    func testWheelRangeAndQuickUndoCannotOverwriteANewerAction() throws {
+        let now = day(2026, 12, 24, 1).addingTimeInterval(23)
+        let pm = install([Project(name: "Film")])
+        let request = try XCTUnwrap(pm.delayedPunch(now: now))
+        let midnight = day(2026,12,24)
+        XCTAssertEqual(request.wheelRange(now: now).lowerBound, midnight)
+        XCTAssertEqual(request.wheelSelection(now, now: now), now.addingTimeInterval(-23))
+        XCTAssertEqual(request.wheelSelection(midnight.addingTimeInterval(-60), now: now), midnight)
+        XCTAssertTrue(pm.applyDelayed(request, at: midnight, now: now))
+        let receipt = try XCTUnwrap(pm.lastBatch)
+        let timer = try XCTUnwrap(pm.activeTimers(now: now).first)
+        XCTAssertTrue(pm.stopTimer(timer.id, now: now))
+        XCTAssertFalse(pm.undoBatch(receipt))
+        XCTAssertTrue(pm.activeTimers(now: now).isEmpty)
+        XCTAssertEqual(open().projects[0].noteRows[0].orari, "00:00-01:00")
+        XCTAssertTrue(pm.update(pm.projects[0]) { $0.noteRows.insert(self.row("24/12/26", "09:78-"), at: 0) })
+        XCTAssertNil(pm.delayedPunch(now: now))
+    }
+}
+
+// MARK: - Monte Ore 4.9.2: due ordinamenti, collegamenti e titoli
+
+extension MonteOreTests {
+    private func outline(_ pm: ProjectManager, searching term: String = "") -> ArchiveOutline {
+        let items = pm.grouped(backup: true, includeHidden: !term.isEmpty, query: term)
+        return ArchiveOutline(items, expanded: pm.preferences.expandedPastFamilies ?? [], searching: !term.isEmpty)
+    }
+
+    func testOutlineUsesPermanentIDNeverSimilarNamesOrTitles() throws {
+        let a = Project(name: "Cinema")
+        let b = Project(name: "Cinema")
+        let other = Project(name: "Cinema Settembre 26")
+        let notes = [sheet(a, 2026, 9, []), sheet(a, 2025, 6, []), sheet(b, 2026, 9, []),
+                     sheet(b, 2026, 1, []), other]
+        let pm = install([a], past: notes)
+        XCTAssertTrue(pm.preferences.groupsPast)
+        XCTAssertNil(pm.preferences.expandedPastFamilies)
+        let before = outline(pm)
+        XCTAssertEqual(before.rows.count, 3)
+        XCTAssertEqual(before.rows.compactMap(\.note).map(\.id), [other.id])
+        let links = Dictionary(uniqueKeysWithValues: before.families.map { ($0.id, $0.link(home: [a.id])) })
+        XCTAssertEqual(links[a.id], .home)
+        XCTAssertEqual(links[b.id], .archive)
+        XCTAssertEqual(links[other.id], .independent)
+        let yellow = pm.navigationProjects(backup: true)
+        pm.togglePastFamily(a.id)
+        XCTAssertEqual(outline(open()).rows.filter(\.nested).compactMap(\.note).map(\.id), [notes[0].id, notes[1].id])
+        XCTAssertEqual(pm.navigationProjects(backup: true), yellow)
+        XCTAssertEqual(outline(pm, searching: "Cinema").rows.count, 7)
+        XCTAssertEqual(pm.preferences.expandedPastFamilies, [a.id])
+        XCTAssertTrue(pm.update(a) { $0.projectName = "Progetto" })
+        XCTAssertEqual(outline(pm).rows.filter(\.nested).map(\.family.name), ["Progetto", "Progetto"])
+        pm.togglePastFamily(a.id)
+        XCTAssertEqual(outline(open()).rows.count, 3)
+        let soleArchive = ArchiveFamily.grouped([notes[3]])[0]
+        XCTAssertEqual(soleArchive.link(home: [a.id]), .archive)
+    }
+
+    func testMigration491SeparateOrdersAndJSONRoundTrip() throws {
+        let a = Project(name: "Alfa"), b = Project(name: "Beta"), c = Project(name: "C")
+        let past = [sheet(b, 2026, 2, []), sheet(a, 2026, 4, []), sheet(b, 2026, 6, []),
+                    sheet(c, 2026, 5, []), sheet(a, 2026, 1, [])]
+        var old = ProjectLibrary()
+        old.backupProjects = past
+        old.preferences.automaticPastOrder = false
+        old.preferences.fullMonthTitles = true
+        let serialized = try JSONEncoder().encode(old)
+        XCTAssertFalse(String(decoding: serialized, as: UTF8.self).contains("pastMonthOrder"))
+        let pm = open()
+        XCTAssertTrue(pm.importLibrary(try JSONDecoder().decode(ProjectLibrary.self, from: serialized)))
+        XCTAssertEqual(pm.preferences.monthFormat, .full)
+        func order() -> [UUID] { pm.displayedBackupProjects().map(\.id) }
+        XCTAssertEqual(order(), [0,2,1,4,3].map { past[$0].id })
+        pm.togglePastFamily(b.id)
+        pm.moveArchive(outline(pm), indices: [1], offset: 3)
+        XCTAssertEqual(order(), [2,0,1,4,3].map { past[$0].id })
+        pm.moveArchive(outline(pm), indices: [0], offset: 5)
+        let grouped = [1,4,3,2,0].map { past[$0].id }
+        XCTAssertEqual(order(), grouped)
+        XCTAssertEqual(pm.backupProjects, past)
+        pm.setPreference(\.groupPastByProject, false)
+        XCTAssertEqual(order(), past.map(\.id))
+        pm.moveProjects(pm.displayedBackupProjects(), backup: true, indices: [4], offset: 1)
+        let free = [0,4,1,2,3].map { past[$0].id }
+        XCTAssertEqual(order(), free)
+        pm.setPreference(\.groupPastByProject, true)
+        XCTAssertEqual(order(), grouped)
+        pm.setPreference(\.automaticPastOrder, true)
+        XCTAssertEqual(order(), [1,4,2,0,3].map { past[$0].id })
+        pm.setPreference(\.automaticPastOrder, false)
+        XCTAssertEqual(order(), grouped)
+        pm.setPreference(\.monthFormat, .numeric)
+        let exported = try ProjectLibrary.importFile(pm.getExportURL(directory: root))
+        XCTAssertEqual(exported, open().library)
+        XCTAssertEqual(exported.preferences.expandedPastFamilies, [b.id])
+        XCTAssertEqual(exported.preferences.monthFormat, .numeric)
+        XCTAssertEqual(exported.orderedArchives.map(\.id), grouped)
+        XCTAssertEqual(exported.backupProjects.map(\.id), free)
+    }
+
+    func testDraggingOneMonthCannotChangeFamilyAndChangesOnlyVisibleSlots() throws {
+        let a = Project(name: "A"), b = Project(name: "B")
+        let past = [sheet(a, 2026, 1, []), sheet(a, 2025, 3, []), sheet(a, 2024, 6, []),
+                    sheet(b, 2026, 10, [])]
+        let pm = install([], past: past)
+        pm.togglePastFamily(a.id)
+        pm.setPreference(\.selectedBackupYears, [2024,2026])
+        let view = outline(pm)
+        XCTAssertNil(view.move(from: [2], to: 4))
+        XCTAssertNil(view.move(from: [0], to: 3))
+        XCTAssertNil(view.move(from: [1], to: 0))
+        XCTAssertNil(view.move(from: [1,2], to: 4))
+        XCTAssertNil(view.move(from: [2], to: 10))
+        pm.moveArchive(view, indices: [2], offset: 4)
+        XCTAssertTrue(pm.preferences.sortsPast)
+        pm.moveArchive(view, indices: [2], offset: 1)
+        XCTAssertFalse(pm.preferences.sortsPast)
+        XCTAssertEqual(pm.navigationProjects(backup: true).map(\.id), [past[2].id, past[0].id, past[3].id])
+        pm.moveArchive(view, indices: [2], offset: 1)
+        XCTAssertNotNil(pm.operationError)
+        pm.setPreference(\.selectedBackupYears, [])
+        XCTAssertEqual(pm.navigationProjects(backup: true).map(\.id), [2,1,0,3].map { past[$0].id })
+        pm.setPreference(\.selectedBackupYears, [2024])
+        XCTAssertEqual(outline(pm).rows.count, 1)
+        XCTAssertEqual(outline(pm).rows.first?.note?.id, past[2].id)
+        XCTAssertEqual(outline(pm, searching: "A").rows.count, 4)
+        XCTAssertEqual(pm.preferences.selectedBackupYears, [2024])
+    }
+
+    func testNewMonthJoinsManuallyOrderedFamilyAndOldKeysArePruned() throws {
+        let a = Project(name: "A"), b = Project(name: "B")
+        let past = [sheet(a, 2026, 1, []), sheet(b, 2025, 9, [])]
+        let pm = install([a, b], past: past)
+        pm.moveArchive(outline(pm), indices: [1], offset: 0)
+        pm.togglePastFamily(a.id)
+        var data = pm.library
+        let month = sheet(b, 2026, 11, [])
+        data.backupProjects.append(month)
+        data.preferences.pastMonthOrder?.append(contentsOf: [past[0].id, UUID()])
+        data.preferences.pastFamilyOrder?.append(contentsOf: [a.id, UUID()])
+        data.preferences.expandedPastFamilies?.insert(UUID())
+        XCTAssertTrue(pm.importLibrary(data))
+        XCTAssertEqual(pm.preferences.pastFamilyOrder, [b.id, a.id])
+        XCTAssertEqual(pm.preferences.pastMonthOrder, past.map(\.id))
+        XCTAssertEqual(pm.preferences.expandedPastFamilies, [a.id])
+        XCTAssertEqual(pm.navigationProjects(backup: true), [past[1], month, past[0]])
+        data.backupProjects.removeFirst()
+        XCTAssertTrue(pm.importLibrary(data))
+        XCTAssertEqual(pm.preferences.expandedPastFamilies, [])
+        XCTAssertEqual(pm.preferences.pastFamilyOrder, [b.id])
+        XCTAssertEqual(pm.preferences.pastMonthOrder, [past[1].id])
+    }
+
+    func testUniformFormatsAcrossLegacyAndStructuredMonthsWithoutChangingSearchOrData() throws {
+        let a = Project(name: "X")
+        let old = Project(name: "Lunghissimo progetto - Novembre 2026")
+        let month = sheet(a, 2026, 11, [])
+        let pm = install([Project(name: "Lunghissimo progetto - Novembre 2026")], past: [old, month])
+        XCTAssertEqual(pm.preferences.monthFormat, .abbreviated)
+        let before = pm.backupProjects
+        for format in MonthTitleFormat.allCases {
+            pm.setPreference(\.monthFormat, format)
+            XCTAssertEqual(open().preferences.monthFormat, format)
+            XCTAssertEqual(old.archiveTitle(format), "Lunghissimo progetto - " + format.rawValue)
+            XCTAssertEqual(month.archiveTitle(format), "X - " + format.rawValue)
+            XCTAssertEqual(pm.grouped(backup: true, query: format.rawValue).count, 2)
+            XCTAssertEqual(pm.navigationProjects(backup: true, query: "X - " + format.rawValue), [month])
+            XCTAssertEqual(pm.backupProjects, before)
+        }
+        XCTAssertTrue(pm.navigationProjects(backup: false, query: "11/26").isEmpty)
+        let unknown = Project(name: "Indipendente", noteRows: [row("04/11/26")])
+        XCTAssertEqual(unknown.archiveTitle(.numeric), "Indipendente")
+        XCTAssertEqual(month.name, "X Novembre 26")
+        XCTAssertEqual(old.name, "Lunghissimo progetto - Novembre 2026")
     }
 }

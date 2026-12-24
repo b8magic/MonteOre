@@ -374,6 +374,12 @@ extension NoteDay {
     }
 }
 
+enum MonthTitleFormat: String, CaseIterable {
+    case full = "Novembre 2026"
+    case abbreviated = "Nov 26"
+    case numeric = "11/26"
+}
+
 struct NoteMonth: Hashable, Comparable, Identifiable {
     let year: Int
     let month: Int
@@ -399,6 +405,14 @@ struct NoteMonth: Hashable, Comparable, Identifiable {
     var short: String { label + String(format: " %02d", year % 100) }
     var abbreviated: String { String(label.prefix(3)) + String(format: " %02d", year % 100) }
     var numeric: String { String(format: "%02d/%02d", month, year % 100) }
+
+    func formatted(_ format: MonthTitleFormat) -> String {
+        switch format {
+        case .full: return title
+        case .abbreviated: return abbreviated
+        case .numeric: return numeric
+        }
+    }
 }
 
 struct Project: Identifiable, Codable, Equatable {
@@ -465,6 +479,11 @@ struct Project: Identifiable, Codable, Equatable {
         return archiveSortName == projectName ? nil : legacyPeriod
     }
 
+    func archiveTitle(_ format: MonthTitleFormat) -> String {
+        guard let month = titleMonth else { return displayName }
+        return archiveSortName + " - " + month.formatted(format)
+    }
+
     var totalProjectMinutes: Int {
         noteRows.reduce(0) { addingMinutes($0, $1.totalMinutes) }
     }
@@ -494,8 +513,17 @@ struct Project: Identifiable, Codable, Equatable {
         return result
     }
 
-    func matches(_ query: String) -> Bool {
-        query.isEmpty || name.localizedCaseInsensitiveContains(query) || displayName.localizedCaseInsensitiveContains(query) || noteRows.contains {
+    func matches(_ query: String, archive: Bool = false) -> Bool {
+        if query.isEmpty || name.localizedCaseInsensitiveContains(query) || displayName.localizedCaseInsensitiveContains(query) {
+            return true
+        }
+        if archive, let month = titleMonth {
+            let prefix = archiveSortName + " - "
+            if MonthTitleFormat.allCases.contains(where: {
+                (prefix + month.formatted($0)).localizedCaseInsensitiveContains(query)
+            }) { return true }
+        }
+        return noteRows.contains {
             $0.note.localizedCaseInsensitiveContains(query) || $0.giorno.localizedCaseInsensitiveContains(query)
         }
     }
@@ -624,7 +652,7 @@ struct WorkInterval: Identifiable, Equatable {
     }
 }
 
-// La pressione prolungata conserva l'azione mostrata: una conferma tardiva
+// Gli orari rapidi conservano l'azione mostrata: una conferma tardiva
 // non deve mai riavviare un cronometro già fermato dalla Live Activity.
 struct DelayedPunch: Identifiable {
     let project: Project
@@ -633,6 +661,23 @@ struct DelayedPunch: Identifiable {
     let closed: [TimeSegment]
     var id: UUID { project.id }
     var action: String { timer == nil ? "Avvia" : "Ferma" }
+
+    func receipt(at time: Date) -> String {
+        let verb = timer == nil ? "Avviato" : "Fermato"
+        return verb + " alle " + NoteDay.string(time, format: "HH:mm")
+    }
+
+    func wheelRange(now: Date) -> ClosedRange<Date> {
+        let start = timer?.startedAt ?? day
+        let next = NoteDay.calendar.date(byAdding: .day, value: 1, to: day) ?? now
+        return start...max(start, min(now, next.addingTimeInterval(-1)))
+    }
+
+    func wheelSelection(_ value: Date, now: Date) -> Date {
+        let bounds = wheelRange(now: now)
+        let minute = NoteDay.calendar.dateInterval(of: .minute, for: value)?.start ?? value
+        return min(bounds.upperBound, max(minute, bounds.lowerBound))
+    }
 
     func duration(at time: Date, now: Date) -> Int {
         timer?.elapsed(at: time) ?? max(0, NoteDay.minute(now, on: day) - NoteDay.minute(time, on: day))
@@ -1121,9 +1166,27 @@ struct ProjectPreferences: Codable, Equatable {
     var allowCollapsing: Bool?
     var automaticPastOrder: Bool?
     var fullMonthTitles: Bool?
+    var numericMonthTitles: Bool?
+    var groupPastByProject: Bool?
+    var expandedPastFamilies: Set<UUID>?
+    // L'ordine libero è quello dei file. Il secondo ordinamento non sposta
+    // quei file e conserva anche la posizione dei gruppi rimasti con un mese.
+    var pastFamilyOrder: [UUID]?
+    var pastMonthOrder: [UUID]?
     var locksVisible: Bool { showLocks ?? true }
     var groupsCanCollapse: Bool { allowCollapsing ?? true }
     var sortsPast: Bool { automaticPastOrder ?? true }
+    var groupsPast: Bool { groupPastByProject ?? true }
+    var monthFormat: MonthTitleFormat {
+        get {
+            if fullMonthTitles == true { return .full }
+            return numericMonthTitles == true ? .numeric : .abbreviated
+        }
+        set {
+            fullMonthTitles = newValue == .full
+            numericMonthTitles = newValue == .numeric ? true : nil
+        }
+    }
     var pastMonthsVisible = true
     var selectedBackupYears: Set<Int> = []
     var hiddenBackupLabelIDs: Set<UUID> = []
@@ -1163,6 +1226,87 @@ struct ProjectPreferences: Codable, Equatable {
     }
 }
 
+// Una famiglia contiene solo le note che hanno superato i filtri. Né il
+// nome né l'anno sono chiavi: due progetti omonimi rimangono distinti.
+struct ArchiveFamily: Identifiable {
+    let id: UUID
+    let notes: [Project]
+    var name: String { notes.first?.projectName ?? "" }
+
+    static func grouped(_ notes: [Project]) -> [Self] {
+        let groups = Dictionary(grouping: notes, by: \.familyID)
+        var seen = Set<UUID>()
+        return notes.compactMap { project in
+            let id = project.familyID
+            guard seen.insert(id).inserted, let members = groups[id] else { return nil }
+            return Self(id: id, notes: members)
+        }
+    }
+
+    enum Link: String {
+        case independent = "Indipendente", home = "In Home", archive = "Solo archivio"
+    }
+
+    func link(home: Set<UUID>) -> Link {
+        if home.contains(id) { return .home }
+        return notes.count > 1 || notes.first?.seriesID != nil ? .archive : .independent
+    }
+}
+
+struct ArchiveOutline {
+    struct Row: Identifiable {
+        enum ID: Hashable { case family(UUID), note(UUID) }
+        let family: ArchiveFamily
+        let note: Project?
+        let expanded: Bool
+        var nested: Bool { note != nil && family.notes.count > 1 }
+        var id: ID { note.map { .note($0.id) } ?? .family(family.id) }
+    }
+
+    let families: [ArchiveFamily]
+    let rows: [Row]
+
+    init(_ notes: [Project], expanded: Set<UUID>, searching: Bool) {
+        families = ArchiveFamily.grouped(notes)
+        rows = families.flatMap { group -> [Row] in
+            if group.notes.count == 1 {
+                return [Row(family: group, note: group.notes.first, expanded: false)]
+            }
+            let open = searching || expanded.contains(group.id)
+            let parent = Row(family: group, note: nil, expanded: open)
+            guard open else { return [parent] }
+            return [parent] + group.notes.map { Row(family: group, note: $0, expanded: true) }
+        }
+    }
+
+    // List restituisce le coordinate dell'elenco espanso. Un'intestazione
+    // sposta l'intero blocco, un figlio non può mai uscire dalla sua Storia.
+    func move(from indices: IndexSet, to offset: Int) -> (families: Bool, visible: [UUID], reordered: [UUID])? {
+        guard indices.count == 1, let start = indices.first, rows.indices.contains(start),
+              (0...rows.count).contains(offset) else { return nil }
+        let end = offset > start ? offset - 1 : offset
+        guard rows.indices.contains(end), end != start else { return nil }
+        let source = rows[start], target = rows[end]
+        let visible: [UUID], origin: UUID, destination: UUID
+        if source.nested {
+            guard source.family.id == target.family.id, let from = source.note, let to = target.note else { return nil }
+            visible = source.family.notes.map(\.id)
+            origin = from.id
+            destination = to.id
+        } else {
+            visible = families.map(\.id)
+            origin = source.family.id
+            destination = target.family.id
+        }
+        guard origin != destination, let from = visible.firstIndex(of: origin),
+              let to = visible.firstIndex(of: destination) else { return nil }
+        var reordered = visible
+        reordered.remove(at: from)
+        reordered.insert(origin, at: to)
+        return (!source.nested, visible, reordered)
+    }
+}
+
 struct ProjectLibrary: Codable, Equatable {
     var projects: [Project] = []
     var backupProjects: [Project] = []
@@ -1178,6 +1322,7 @@ struct ProjectLibrary: Codable, Equatable {
         case hiddenBackupLabelIDs, hiddenCurrentLabelIDs
         case collapsedCurrentLabelIDs, collapsedBackupLabelIDs, cycleIncludesCollapsedLabels
         case lockScreenTimers, reportProjectIDs, showLocks, allowCollapsing, automaticPastOrder, fullMonthTitles
+        case numericMonthTitles, groupPastByProject, expandedPastFamilies, pastFamilyOrder, pastMonthOrder
     }
 
     init(from decoder: Decoder) throws {
@@ -1205,6 +1350,11 @@ struct ProjectLibrary: Codable, Equatable {
         preferences.allowCollapsing = try c.decodeIfPresent(Bool.self, forKey: .allowCollapsing)
         preferences.automaticPastOrder = try c.decodeIfPresent(Bool.self, forKey: .automaticPastOrder)
         preferences.fullMonthTitles = try c.decodeIfPresent(Bool.self, forKey: .fullMonthTitles)
+        preferences.numericMonthTitles = try c.decodeIfPresent(Bool.self, forKey: .numericMonthTitles)
+        preferences.groupPastByProject = try c.decodeIfPresent(Bool.self, forKey: .groupPastByProject)
+        preferences.expandedPastFamilies = try c.decodeIfPresent(Set<UUID>.self, forKey: .expandedPastFamilies)
+        preferences.pastFamilyOrder = try c.decodeIfPresent([UUID].self, forKey: .pastFamilyOrder)
+        preferences.pastMonthOrder = try c.decodeIfPresent([UUID].self, forKey: .pastMonthOrder)
         try prepareForImport()
     }
 
@@ -1268,6 +1418,16 @@ struct ProjectLibrary: Codable, Equatable {
     }
 
     mutating func cleanPreferences() {
+        let families = Set(backupProjects.map(\.familyID))
+        preferences.expandedPastFamilies?.formIntersection(families)
+        func clean(_ order: [UUID]?, among ids: Set<UUID>) -> [UUID]? {
+            var remaining = ids
+            return order?.filter { remaining.remove($0) != nil }
+        }
+        preferences.pastFamilyOrder = clean(preferences.pastFamilyOrder, among: families)
+        if preferences.pastMonthOrder != nil {
+            preferences.pastMonthOrder = clean(preferences.pastMonthOrder, among: Set(backupProjects.map(\.id)))
+        }
         if var ids = preferences.reportProjectIDs {
             ids.formIntersection((projects + backupProjects).map(\.id))
             preferences.reportProjectIDs = ids.isEmpty ? nil : ids
@@ -1600,7 +1760,27 @@ extension ProjectLibrary {
     }
 
     var orderedArchives: [Project] {
-        guard preferences.sortsPast else { return backupProjects }
+        let list = preferences.sortsPast ? sortedArchives : backupProjects
+        guard preferences.groupsPast else { return list }
+        if preferences.sortsPast { return ArchiveFamily.grouped(list).flatMap(\.notes) }
+        // Per una libreria 4.9 senza queste chiavi vale l'ordine della prima
+        // occorrenza. I nuovi elementi seguono quelli posizionati a mano.
+        func ordered<T: Identifiable>(_ items: [T], by ids: [UUID]?) -> [T] where T.ID == UUID {
+            guard let ids, !ids.isEmpty else { return items }
+            var remaining = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+            let placed = ids.compactMap { remaining.removeValue(forKey: $0) }
+            return placed + items.filter { remaining[$0.id] != nil }
+        }
+        let families = ArchiveFamily.grouped(ordered(list, by: preferences.pastMonthOrder))
+        return ordered(families, by: preferences.pastFamilyOrder).flatMap(\.notes)
+    }
+
+    mutating func rememberGroupedOrder(_ notes: [Project]) {
+        preferences.pastFamilyOrder = ArchiveFamily.grouped(notes).map(\.id)
+        preferences.pastMonthOrder = notes.map(\.id)
+    }
+
+    private var sortedArchives: [Project] {
         // Calcola le chiavi una volta, non dentro ogni confronto. L'ordine fisico
         // resta intatto finché l'utente non trascina una riga.
         let keys = backupProjects.map { p in
@@ -1688,7 +1868,7 @@ extension ProjectLibrary {
         }
     }
 
-    mutating func rollOver(_ id: UUID, now: Date) throws {
+    mutating func rollOver(_ id: UUID, now: Date, consolidate: Bool = true) throws {
         guard let i = projects.firstIndex(where: { $0.id == id }) else { return }
         let source = projects[i], thisMonth = NoteMonth(now)
         var groups: [NoteMonth: [NoteRow]] = [:]
@@ -1701,7 +1881,7 @@ extension ProjectLibrary {
         }
         for month in groups.keys.sorted() {
             let target = try destination(for: source, month: month, now: now)
-            try append(groups[month] ?? [], to: target, following: source.id)
+            try append(groups[month] ?? [], to: target, following: source.id, consolidate: consolidate)
         }
     }
 
@@ -2292,7 +2472,7 @@ struct MergeReview {
         }
     }
 
-    private static func conflicts(_ lines: [Line], with existing: [Project]) -> Set<ReportRow.ID> {
+    fileprivate static func conflicts(_ lines: [Line], with existing: [Project]) -> Set<ReportRow.ID> {
         struct Span {
             let id: ReportRow.ID
             let start: Int
@@ -2323,7 +2503,94 @@ struct MergeReview {
     }
 }
 
+// A differenza del rollover al primo tocco, il comando nelle impostazioni
+// valuta ogni progetto per intero. Non spezza mai una nota mista.
+struct ClosedMonthsPlan: Identifiable {
+    struct Entry: Identifiable {
+        let project: Project
+        let months: [NoteMonth]
+        let reason: String?
+        let existing: [NoteMonth]
+        let overlaps: [String]
+        var id: UUID { project.id }
+        var needsReview: Bool { !overlaps.isEmpty }
+    }
+
+    let id = UUID()
+    let original: ProjectLibrary
+    let current: NoteMonth
+    let entries: [Entry]
+    var unchanged: [Entry] { entries.filter { $0.reason != nil } }
+    var eligible: [Entry] { entries.filter { $0.reason == nil } }
+
+    func selected(reviewed: Set<UUID>) -> [Entry] {
+        eligible.filter { !$0.needsReview || reviewed.contains($0.id) }
+    }
+
+    init(_ data: ProjectLibrary, now: Date = Date()) {
+        original = data
+        let month = NoteMonth(now)
+        current = month
+        let archives = Dictionary(grouping: data.backupProjects, by: \.familyID)
+        entries = data.projects.compactMap { project in
+            let rows = project.noteRows
+            guard !rows.isEmpty else { return nil }
+            let dates = rows.compactMap(\.date)
+            let months = Set(dates.map(NoteMonth.init)).sorted()
+            let reason: String?
+            if rows.contains(where: { $0.segments.contains { $0.end == nil } }) {
+                reason = "Cronometro aperto"
+            } else if dates.count != rows.count {
+                reason = "Data da correggere"
+            } else if rows.contains(where: { $0.keepInPlace == true }) {
+                reason = "Riga lasciata qui per scelta"
+            } else if months.contains(where: { $0 > month }) {
+                reason = "Contiene date future"
+            } else if months.contains(month) {
+                reason = months.count > 1 ? "Mesi passati e mese corrente" : "Mese corrente"
+            } else if rows.contains(where: { row in
+                let parts = row.segments
+                return parts.count != row.orari.split(whereSeparator: \.isWhitespace).count ||
+                    parts.contains { ($0.end ?? -1) < $0.start }
+            }) {
+                reason = "Orario da controllare"
+            } else { reason = nil }
+            guard reason == nil else {
+                return Entry(project: project, months: months, reason: reason, existing: [], overlaps: [])
+            }
+            let previous = archives[project.familyID] ?? []
+            let occupied = Set(previous.compactMap(\.legacyPeriod))
+            let lines = rows.map { MergeReview.Line(source: project, original: $0, row: $0, selected: true) }
+            let conflicts = MergeReview.conflicts(lines, with: previous)
+            let warnings = lines.filter { conflicts.contains($0.id) }.map {
+                $0.row.giorno + " · " + $0.row.displayedTimes
+            }
+            return Entry(project: project, months: months, reason: nil,
+                         existing: months.filter(occupied.contains), overlaps: warnings)
+        }
+    }
+}
+
 extension ProjectManager {
+    @discardableResult
+    func archiveClosedMonths(_ plan: ClosedMonthsPlan, reviewed: Set<UUID> = [], now: Date = Date()) -> Bool {
+        batch("Archivia mesi conclusi") { data in
+            guard data == plan.original, plan.current == NoteMonth(now) else {
+                throw StoreError("Il registro o il mese è cambiato. Riapri l’anteprima.")
+            }
+            let selected = plan.selected(reviewed: reviewed)
+            guard !selected.isEmpty else { throw StoreError("Nessuna mensilità da archiviare.") }
+            for entry in selected {
+                // Trasferimento puro: non fondere appunti, spunte o possibili
+                // duplicati con le righe già presenti nella destinazione.
+                try data.rollOver(entry.id, now: now, consolidate: false)
+                guard data.item(entry.id)?.noteRows.isEmpty == true else {
+                    throw StoreError("Impossibile archiviare l’intero progetto. Riapri l’anteprima.")
+                }
+            }
+        }
+    }
+
     @discardableResult
     func unite(_ choice: MergeChoice, comparedTo original: ProjectLibrary, now: Date = Date()) -> Bool {
         batch("Riunione progetti") { data in
@@ -2485,10 +2752,12 @@ final class ProjectManager: ObservableObject {
 
     func setPreference<T>(_ key: WritableKeyPath<ProjectPreferences, T>, _ value: T) {
         let visible = preferences.pastMonthsVisible
-        let wasAuto = preferences.sortsPast
         if commit({ library in
+            let grouped = library.preferences.groupsPast
             library.preferences[keyPath: key] = value
-            if wasAuto && !library.preferences.sortsPast { library.backupProjects = self.library.orderedArchives }
+            if grouped && !library.preferences.groupsPast && library.preferences.pastFamilyOrder == nil {
+                library.rememberGroupedOrder(library.backupProjects)
+            }
         }), visible, !preferences.pastMonthsVisible, isBackup {
             returnToCurrent()
         }
@@ -2672,7 +2941,9 @@ final class ProjectManager: ObservableObject {
         let rows = project.noteRows.filter { $0.date == day }
         let today = timerCandidates.filter { $0.projectID == project.id && $0.day == day }
         let timer = today.first { $0.isActive(at: now) }
-        if timer == nil, !today.isEmpty || rows.last?.orari.hasSuffix("-") == true {
+        if timer == nil, !today.isEmpty || rows.contains(where: {
+            $0.orari.split(whereSeparator: \.isWhitespace).contains { $0.hasSuffix("-") }
+        }) {
             operationError = "L'avvio di oggi non è valido o è nel futuro. Controlla la nota."
             return nil
         }
@@ -2693,10 +2964,16 @@ final class ProjectManager: ObservableObject {
             operationError = message
             return false
         }
-        if let timer = request.timer {
-            return stopTimer(timer.id, now: time)
-        }
-        return tapTimer(now: time)
+        let initial = library, selection = currentID
+        let saved: Bool
+        if let timer = request.timer { saved = stopTimer(timer.id, now: time) }
+        else { saved = tapTimer(now: time) }
+        guard saved, initial != library else { return false }
+        // Ripristina anche un eventuale cambio mese o una fusione di righe;
+        // non basta rimuovere l'ultimo orario dal testo.
+        lastBatch = LibraryUndo(title: request.receipt(at: time), before: initial,
+                                after: library, previousSelection: selection)
+        return true
     }
 
     @discardableResult
@@ -2862,8 +3139,40 @@ final class ProjectManager: ObservableObject {
         commit { $0.labels.move(fromOffsets: indices, toOffset: offset) }
     }
 
+    func togglePastFamily(_ id: UUID) {
+        var ids = preferences.expandedPastFamilies ?? []
+        if !ids.insert(id).inserted { ids.remove(id) }
+        setPreference(\.expandedPastFamilies, ids)
+    }
+
+    func moveArchive(_ outline: ArchiveOutline, indices: IndexSet, offset: Int) {
+        guard preferences.groupsPast, let move = outline.move(from: indices, to: offset) else { return }
+        commit { data in
+            let list = data.orderedArchives
+            let families = ArchiveFamily.grouped(list)
+            let visible = Set(move.visible)
+            var order = move.families ? families.map(\.id) : list.map(\.id)
+            let slots = order.indices.filter { visible.contains(order[$0]) }
+            let current = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+            guard slots.map({ order[$0] }) == move.visible,
+                  outline.families.allSatisfy({ group in
+                      group.notes.allSatisfy {
+                          current[$0.id]?.familyID == group.id && current[$0.id]?.labelID == $0.labelID
+                      }
+                  }) else {
+                throw StoreError("Elenco modificato. Riprova il riordino.")
+            }
+            for (slot, id) in zip(slots, move.reordered) { order[slot] = id }
+            data.rememberGroupedOrder(list)
+            if move.families { data.preferences.pastFamilyOrder = order }
+            else { data.preferences.pastMonthOrder = order }
+            data.preferences.automaticPastOrder = false
+        }
+    }
+
     func moveProjects(_ group: [Project], backup: Bool, indices: IndexSet, offset: Int) {
-        guard indices.allSatisfy(group.indices.contains), (0...group.count).contains(offset) else { return }
+        guard !(backup && preferences.groupsPast),
+              indices.allSatisfy(group.indices.contains), (0...group.count).contains(offset) else { return }
         let ids = Set(group.map(\.id))
         commit { data in
             var list = backup ? data.orderedArchives : data.projects
@@ -2889,7 +3198,7 @@ final class ProjectManager: ObservableObject {
 
     func grouped(backup: Bool, includeHidden: Bool = false, query: String = "") -> [Project] {
         let list = (backup ? library.orderedArchives : projects).filter { project in
-            (includeHidden || library.isVisible(project, backup: backup)) && project.matches(query)
+            (includeHidden || library.isVisible(project, backup: backup)) && project.matches(query, archive: backup)
         }
         let groups = Dictionary(grouping: list, by: \.labelID)
         return (groups[nil] ?? []) + labels.flatMap { groups[$0.id] ?? [] }
@@ -3191,31 +3500,26 @@ struct ProjectEditToggleButton: View {
     }
 }
 
-// Il mese rimane separato dal nome memorizzato. Se la riga è stretta,
-// si accorcia prima la data, mai il nome usato nella ricerca o nei backup.
+// Una sola grafia per tutto l'archivio. La larghezza può cambiare
+// leggermente il corpo del testo, ma mai il formato del mese.
 private struct MonthlyTitle: View {
     let name: String
     let month: NoteMonth
-    let full: Bool
+    let format: MonthTitleFormat
 
     var body: some View {
         let title = name + " - " + month.title
-        if full {
+        if format == .full {
             Text(title)
         } else {
+            let line = Text(name) + Text(" - " + month.formatted(format)).font(.subheadline)
             ViewThatFits(in: .horizontal) {
-                Text(title).fixedSize()
-                (Text(name) + Text(" - " + month.title).font(.subheadline)).fixedSize()
-                (Text(name) + Text(" - " + month.abbreviated).font(.subheadline)).fixedSize()
-                // Dimensiona la riga in base al nome da solo. Se entra, lasciala
-                // su una riga comprimendo quanto basta per la data numerica.
                 Text(name).fixedSize().hidden()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .overlay(alignment: .leading) {
-                        (Text(name) + Text(" - " + month.numeric).font(.caption.weight(.medium)))
-                            .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.72)
+                        line.lineLimit(1).allowsTightening(true).minimumScaleFactor(0.72)
                     }
-                Text(name) + Text(" - " + month.abbreviated).font(.subheadline)
+                line
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
@@ -3223,12 +3527,58 @@ private struct MonthlyTitle: View {
     }
 }
 
+private struct ArchiveHeader: View {
+    let family: ArchiveFamily
+    let expanded: Bool
+    let searching: Bool
+    @ObservedObject var manager: ProjectManager
+    @State private var assignLabel = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let running = family.notes.contains { manager.isProjectRunning($0) }
+        Button {
+            if !searching { manager.togglePastFamily(family.id) }
+        } label: {
+            HStack(spacing: 7) {
+                Text(family.name).fontWeight(.medium).multilineTextAlignment(.leading)
+                if !searching {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: expanded)
+                }
+                Spacer(minLength: 0)
+                Text("\(family.notes.count) mesi").font(.subheadline).fixedSize()
+                    .foregroundStyle(running ? Color.black : Color.secondary)
+            }
+            .foregroundStyle(running ? Color.black : Color.primary)
+            .padding(.horizontal, 10).frame(minHeight: 44)
+            .background(running ? Color.yellow : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel((searching ? "" : (expanded ? "Comprimi " : "Espandi ")) + family.name)
+        .accessibilityValue("\(family.notes.count) mesi" + (running ? ", cronometro attivo" : ""))
+        .accessibilityRemoveTraits(searching ? .isButton : [])
+        .contextMenu {
+            Button("Etichetta", systemImage: "tag") { assignLabel = true }
+        }
+        .sheet(isPresented: $assignLabel) {
+            if let project = family.notes.first {
+                LabelAssignmentView(project: project, projectManager: manager)
+            }
+        }
+        .onDrag { NSItemProvider(object: (family.notes.first?.id.uuidString ?? "") as NSString) }
+    }
+}
 // MARK: - ProjectRowView
 struct ProjectRowView: View {
     let project: Project
     let isBackupRow: Bool
     @ObservedObject var projectManager: ProjectManager
     var editingProjects: Bool
+    var nested = false
 
     @State private var isHighlighted = false
     @State private var showSheet      = false
@@ -3245,31 +3595,49 @@ struct ProjectRowView: View {
                 }
             }) {
                 HStack {
-                    if isBackupRow, let month = project.titleMonth {
+                    if nested {
+                        let month = project.legacyPeriod
+                        Text(month?.formatted(projectManager.preferences.monthFormat) ?? project.projectName)
+                            .accessibilityLabel(project.displayName)
+                        Spacer(minLength: 4)
+                        Text(project.totalProjectTimeString).monospacedDigit().font(.subheadline)
+                            .foregroundStyle(running ? Color.black : Color.secondary)
+                    } else if isBackupRow, let month = project.titleMonth {
                         MonthlyTitle(name: project.archiveSortName, month: month,
-                                     full: projectManager.preferences.fullMonthTitles == true)
+                                     format: projectManager.preferences.monthFormat)
                     } else { Text(project.displayName) }
-                    Spacer(minLength: 0)
+                    if !nested { Spacer(minLength: 0) }
                 }
                 .foregroundColor(running ? .black : .primary)
                 .padding(.vertical, 8)
                 .padding(.horizontal, 10)
+                .padding(.leading, nested ? 24 : 0)
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
             }
             .disabled(projectManager.lock(backup: isBackupRow).map { $0 != project.labelID } ?? false)
             .buttonStyle(PlainButtonStyle())
             .contentShape(Rectangle())
 
-            Divider().frame(width: 1).background(Color.gray)
-
-            Button(action: { showSheet = true }) {
-                Text(editingProjects ? "Rinomina o Elimina" : "Etichetta")
-                    .font(.footnote)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundColor(.blue)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 10)
+            if !nested || editingProjects {
+                Divider().frame(width: 1).background(Color.gray)
+                Button(action: { showSheet = true }) {
+                    if nested {
+                        Image(systemName: "ellipsis.circle")
+                            .accessibilityLabel("Rinomina o Elimina")
+                            .frame(width: 44, height: 44)
+                    } else {
+                        Text(editingProjects ? "Rinomina o Elimina" : "Etichetta")
+                            .font(.footnote)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
+                    }
+                }
+                .foregroundColor(.blue)
+                .buttonStyle(.plain)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
         }
         .background(
             running
@@ -3786,7 +4154,8 @@ struct MoveRowSheet: View {
                             ForEach(group.projects) { p in
                                 Button(action: { onMove(p) }) {
                                     HStack {
-                                        Text(p.displayName)
+                                        Text(p.archiveTitle(projectManager.preferences.monthFormat))
+                                            .accessibilityLabel(p.displayName)
                                         Spacer()
                                     }
                                 }
@@ -3882,7 +4251,7 @@ struct NoteView: View {
         if let month = headingMonth {
             VStack(alignment: .leading, spacing: 3) {
                 MonthlyTitle(name: storyMonth != nil ? project.projectName : project.archiveSortName, month: month,
-                             full: projectManager.preferences.fullMonthTitles == true)
+                             format: projectManager.preferences.monthFormat)
                     .font(.title3.bold())
                     .lineLimit(compact ? 1 : 3)
                     .underline(true, color: projectNameColor)
@@ -4333,7 +4702,8 @@ struct ComeFunzionaSheetView: View {
                         • Lo spostamento di una riga tra due progetti è immediato. ‘Annulla’ scarta solo le altre modifiche non salvate.
                         • Se necessario aggiungi nuove righe con ‘+’.
                         • Cambiando la data, le righe si riordinano. Se una riga cambia mese, «Conferma» la trasferisce nella mensilità proposta; «Lasciala dov'è» salva la nuova data mantenendola nella stessa nota, anche al prossimo cambio di mese.
-                        • Hai dimenticato di pigiare? Tieni premuto «Pigia il tempo», scegli 5, 15 o 30 minuti fa oppure un orario preciso di oggi. Controlla se stai avviando o fermando e conferma con il pulsante giallo. Con un tocco breve registri subito l'ora attuale.
+                        • Un tocco su «Pigia il tempo» registra subito l’ora attuale. Scorri verso l’alto sul pulsante o tienilo premuto per gli orari rapidi. Se cambi idea, torna al centro prima di sollevare il dito.
+                        • Tocca 5, 15 o 30 minuti fa per avviare o fermare all’ora mostrata. Le scelte non disponibili sono attenuate. Per un’ora diversa tocca «Altra ora», regola le rotelle e conferma in giallo. Per qualche secondo puoi annullare la registrazione rapida in Home.
                         • Il pulsante nero lavora sempre su oggi. Dopo mezzanotte usa «Ferma» nei cronometri attivi per chiudere l'intervallo precedente, oppure correggilo a mano. Per esempio, un turno iniziato alle 23:00 e terminato all'1:29 diventa 23:00-25:29, tutto sul giorno di partenza.
                         """)
                             .font(.body)
@@ -4351,8 +4721,11 @@ struct ComeFunzionaSheetView: View {
                         • In Gestione Progetti trovi i progetti correnti e quelli archiviati nelle Mensilità Passate.
                         • Un progetto ha un solo nome e al massimo un’etichetta. Rinomina e cambio etichetta valgono per tutte le mensilità collegate. Elimina rimuove solo la nota scelta.
                         • Progetti omonimi possono avere Storie separate: rinominare non li collega. In «Riunisci progetti» seleziona le note della stessa etichetta e scegli il progetto esistente in Home. Se Storia trova archivi omonimi indipendenti, puoi controllarli anche da lì. Verifica le date nell’anteprima: puoi correggere o escludere singole righe, nessun orario viene eliminato automaticamente.
-                        • Nei titoli lunghi il mese si abbrevia per fare spazio al nome. Per leggerlo sempre per esteso attiva «Mostra mese e anno per esteso nei titoli» in Impostazioni.
-                        • Le note passate sono ordinate per etichetta, progetto e mese più recente. Il primo trascinamento attiva l’ordine manuale. Dall’ingranaggio puoi ripristinare l’ordine automatico, nascondere la sezione passata o i lucchetti e mantenere tutte le etichette aperte.
+                        • In «Riunisci progetti», «Indipendente» indica una nota senza collegamenti, «In Home» un progetto presente anche tra i correnti, «Solo archivio» una Storia senza progetto corrente. Scegli una destinazione esistente o «Nuovo progetto».
+                        • Con «Raggruppa per progetto» tocca il nome per aprire o chiudere le mensilità. Un mese singolo si apre direttamente. La ricerca apre temporaneamente i gruppi, mentre la freccia gialla scorre anche i mesi nei progetti chiusi.
+                        • In Modifica puoi trascinare un progetto intero o i mesi al suo interno. Disattiva «Raggruppa per progetto» per alternare liberamente le note di progetti diversi. I due ordini manuali restano salvati separatamente. Il primo trascinamento disattiva l’ordine automatico, per etichetta e progetto dal mese più recente.
+                        • Dall’ingranaggio scegli lo stesso formato per tutti i titoli (Novembre 2026, Nov 26 o 11/26), nascondi la sezione passata o i lucchetti e scegli se mantenere le etichette aperte.
+                        • «Archivia mesi conclusi» mostra un’anteprima di tutti i progetti correnti, anche nascosti. Trasferisce solo note interamente di mesi passati e lascia i progetti vuoti in Home. Note miste, date incomplete, righe lasciate in sede e cronometri aperti restano dove sono. Controlla le possibili sovrapposizioni prima di includerle. Puoi annullare l’intera operazione dalla schermata di conferma.
                         """)
                             .font(.body)
                             .lineSpacing(4)
@@ -4392,7 +4765,7 @@ struct ComeFunzionaSheetView: View {
                     Group {
                         Text("A memoria").font(.headline)
                         Text("""
-                        • Tieni premuto «Pigia il tempo» e scegli «A memoria», oppure aprilo da Modifica o da Giornata. Sul calendario tocca due volte la stessa data per un solo giorno, oppure due date diverse per un periodo. Puoi anche trascinare tra due giorni.
+                        • Scorri verso il basso su «Pigia il tempo» per aprire direttamente «A memoria», oppure aprilo da Modifica o da Giornata. Sul calendario tocca due volte la stessa data per un solo giorno, oppure due date diverse per un periodo. Puoi anche trascinare tra due giorni.
                         • Scegli durata e fascia. Per più giorni puoi limitarti a Lun–ven, escludere giorni o toccare un totale giornaliero per fissarlo o sbloccarlo. Il testo blu alterna il totale comprensivo delle ore già segnate e le ore da aggiungere. Le sovrapposizioni richiedono conferma. La notte conta nel giorno di partenza.
                         • Da Modifica, «Aggiungi alla nota» prepara righe separate: «Annulla» le scarta, «Salva» le invia alle mensilità giuste. Da «Pigia il tempo» e Giornata registri direttamente e puoi annullare l’operazione.
                         • Nella stessa nota, al salvataggio gli intervalli del giorno si ordinano in una riga, con tutti gli appunti. I cronometri restano separati fino allo stop e le righe non valide restano da correggere. Se aggiungi ore a una giornata già riportata, ricontrollala in Rendiconto.
@@ -4857,7 +5230,8 @@ private struct FillGapSheet: View {
             HStack(spacing: 12) {
                 LabelDot(label: label)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(project.displayName).font(.headline)
+                    Text(past ? project.archiveTitle(manager.preferences.monthFormat) : project.displayName)
+                        .font(.headline).accessibilityLabel(project.displayName)
                     Text(label?.title ?? "Senza etichetta").font(.subheadline).foregroundStyle(.secondary)
                     if duplicate {
                         Text("\(project.noteRows.last?.giorno ?? "Nessuna data") · \(project.totalProjectTimeString)")
@@ -4881,6 +5255,7 @@ private struct FillGapSheet: View {
         let labels = Dictionary(uniqueKeysWithValues: manager.labels.map { ($0.id, $0) })
         let list = manager.grouped(backup: past, includeHidden: true).filter { project in
             term.isEmpty || project.displayName.localizedCaseInsensitiveContains(term)
+                || (past && project.archiveTitle(manager.preferences.monthFormat).localizedCaseInsensitiveContains(term))
                 || (project.labelID.flatMap { labels[$0]?.title } ?? "Senza etichetta").localizedCaseInsensitiveContains(term)
         }
         let names = Dictionary(grouping: list, by: \.displayName)
@@ -4929,7 +5304,8 @@ private struct FillGapSheet: View {
                         Button {
                             if manager.fillGap(gap, in: selected.id) { dismiss() }
                         } label: {
-                            Text("Assegna a \(selected.displayName)").font(.headline).multilineTextAlignment(.center)
+                            Text("Assegna a \(past ? selected.archiveTitle(manager.preferences.monthFormat) : selected.displayName)")
+                                .font(.headline).multilineTextAlignment(.center)
                                 .lineLimit(2).padding(.horizontal, 12)
                                 .frame(maxWidth: .infinity, minHeight: 52)
                                 .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
@@ -5694,6 +6070,7 @@ private struct ReportProjectsSheet: View {
                     let matches = options.filter { project in
                         let label = manager.labels.first { $0.id == project.labelID }
                         return term.isEmpty || project.displayName.localizedCaseInsensitiveContains(term)
+                            || (past && project.archiveTitle(manager.preferences.monthFormat).localizedCaseInsensitiveContains(term))
                             || (label?.title ?? "Senza etichetta").localizedCaseInsensitiveContains(term)
                     }
                     if !matches.isEmpty {
@@ -5707,7 +6084,8 @@ private struct ReportProjectsSheet: View {
                                     HStack {
                                         LabelDot(label: label)
                                         VStack(alignment: .leading) {
-                                            Text(project.displayName)
+                                            Text(past ? project.archiveTitle(manager.preferences.monthFormat) : project.displayName)
+                                                .accessibilityLabel(project.displayName)
                                             Text(label?.title ?? "Senza etichetta")
                                                 .font(.caption).foregroundStyle(.secondary)
                                         }
@@ -6296,6 +6674,7 @@ private struct SavedBatchView: View {
 
 private struct MergeDateSheet: View {
     let line: MergeReview.Line
+    let format: MonthTitleFormat
     let apply: (Date) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var date = Date()
@@ -6304,7 +6683,7 @@ private struct MergeDateSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 8) {
-                    Text(line.source.displayName).font(.headline)
+                    Text(line.source.archiveTitle(format)).font(.headline)
                     Text([line.original.giorno, line.row.orari, line.row.note].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.subheadline)
                     if case .failure(.missingYear) = NoteDay.parse(line.original.giorno) {
@@ -6337,11 +6716,33 @@ private struct MergeDateSheet: View {
     }
 }
 
+private extension ArchiveFamily.Link {
+    var icon: String {
+        switch self {
+        case .independent: return "doc.text"
+        case .home: return "house.fill"
+        case .archive: return "link"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .independent: return .secondary
+        case .home: return Color(uiColor: UIColor { style in
+            style.userInterfaceStyle == .dark ? .systemMint : UIColor(red: 0.02, green: 0.42, blue: 0.33, alpha: 1)
+        })
+        case .archive: return .blue
+        }
+    }
+}
+
 private struct MergeProjectsSheet: View {
     @ObservedObject var manager: ProjectManager
     @Environment(\.dismiss) private var dismiss
     @State private var original: ProjectLibrary
     @State private var choice = MergeChoice()
+    @State private var expanded: Set<UUID> = []
+    @State private var creating = false
     @State private var step = 0
     @State private var now = Date()
     @State private var editingDate: MergeReview.Line?
@@ -6398,7 +6799,7 @@ private struct MergeProjectsSheet: View {
                 Button("Esci", role: .destructive) { dismiss() }
             }
             .sheet(item: $editingDate) { line in
-                MergeDateSheet(line: line) { date in
+                MergeDateSheet(line: line, format: original.preferences.monthFormat) { date in
                     choice.corrections[line.id] = date
                     choice.excluded.remove(line.id)
                     choice.confirmed.removeAll()
@@ -6409,9 +6810,94 @@ private struct MergeProjectsSheet: View {
         .storageErrors(manager)
     }
 
+    private func badge(_ link: ArchiveFamily.Link, icon: Bool) -> some View {
+        HStack(spacing: 4) {
+            if icon { Image(systemName: link.icon).accessibilityHidden(true) }
+            Text(link.rawValue)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(link.tint)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func sourceRow(_ source: Project, link: ArchiveFamily.Link?, name: String?) -> some View {
+        let checked = choice.sources.contains(source.id)
+        let format = original.preferences.monthFormat
+        let date = source.titleMonth?.formatted(format)
+        return Button {
+            var ids = choice.sources
+            if checked { ids.remove(source.id) } else { ids.insert(source.id) }
+            choice = MergeChoice(sources: ids)
+            creating = false
+        } label: {
+            HStack(spacing: 10) {
+                check(checked)
+                if let link {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name ?? source.archiveSortName).multilineTextAlignment(.leading)
+                        Text((date.map { $0 + " · " } ?? "") + source.totalProjectTimeString)
+                            .foregroundStyle(.secondary).font(.caption.monospacedDigit())
+                    }
+                    Spacer(minLength: 0)
+                    badge(link, icon: true)
+                } else {
+                    Text(date ?? source.legacyPeriod?.formatted(format) ?? source.projectName)
+                        .accessibilityLabel(source.displayName)
+                    Spacer(minLength: 0)
+                    Text(source.totalProjectTimeString).font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.leading, link == nil ? 22 : 0)
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    @ViewBuilder private func sourceFamily(_ group: ArchiveFamily, link: ArchiveFamily.Link, name: String?) -> some View {
+        if group.notes.count == 1, let first = group.notes.first {
+            sourceRow(first, link: link, name: name)
+        } else {
+            let open = expanded.contains(group.id)
+            let count = group.notes.filter { choice.sources.contains($0.id) }.count
+            let minutes = group.notes.reduce(0) { addingMinutes($0, $1.totalProjectMinutes) }
+            Button {
+                if !expanded.insert(group.id).inserted { expanded.remove(group.id) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: link.icon).foregroundStyle(link.tint).frame(width: 22)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(name ?? group.name).multilineTextAlignment(.leading)
+                            Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption.bold())
+                                .accessibilityHidden(true)
+                        }
+                        Text(count == 0 ? "\(group.notes.count) mesi · \(minutesString(minutes))" :
+                                "\(count) su \(group.notes.count) selezionati")
+                            .font(.caption).foregroundStyle(count > 0 ? Color.blue : Color.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    badge(link, icon: false)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? "Comprimi mensilità" : "Espandi mensilità")
+            if open {
+                ForEach(group.notes) { source in sourceRow(source, link: nil, name: nil) }
+            }
+        }
+    }
+
     private var sourceList: some View {
-        let groups = Dictionary(grouping: original.orderedArchives, by: \.labelID)
+        let home = Set(original.projects.map(\.id))
+        let all = ArchiveFamily.grouped(original.orderedArchives)
+        let linked = all.filter { $0.link(home: home) != .independent }
+        let groups = Dictionary(grouping: all.filter { $0.link(home: home) == .independent } + linked,
+                                by: { $0.notes.first?.labelID })
+        let names = Project.choiceNames(in: original.orderedArchives)
         let picked = sources.first
+        let linkedSelection = linked.contains { group in group.notes.contains { choice.sources.contains($0.id) } }
         return List {
             Text("Scegli una o più note passate della stessa etichetta. Verificherai le righe prima di salvarle.")
                 .font(.subheadline).foregroundStyle(.secondary)
@@ -6419,23 +6905,8 @@ private struct MergeProjectsSheet: View {
                 if let group = groups[id], picked == nil || picked?.labelID == id {
                     let item = original.labels.first { $0.id == id }
                     Section {
-                        ForEach(group) { source in
-                            let checked = choice.sources.contains(source.id)
-                            Button {
-                                var ids = choice.sources
-                                if checked { ids.remove(source.id) } else { ids.insert(source.id) }
-                                choice = MergeChoice(sources: ids)
-                            } label: {
-                                HStack {
-                                    check(checked)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(source.displayName)
-                                        Text("\(source.noteRows.count) \(source.noteRows.count == 1 ? "riga" : "righe") · \(source.totalProjectTimeString)")
-                                            .foregroundStyle(.secondary).font(.caption)
-                                    }
-                                    Spacer()
-                                }.contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                        ForEach(group) { family in
+                            sourceFamily(family, link: family.link(home: home), name: names[family.id])
                         }
                     } header: {
                         HStack { LabelDot(label: item); Text(item?.title ?? "Senza etichetta") }
@@ -6443,52 +6914,76 @@ private struct MergeProjectsSheet: View {
                 }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if linkedSelection {
+                Label("Hai selezionato mensilità già collegate. Le righe scelte passeranno a un’altra Storia.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.medium)).symbolRenderingMode(.multicolor)
+                    .padding().frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+            }
+        }
+    }
+
+    @ViewBuilder private func destinationSection(_ title: String, projects: [Project], names: [UUID: String]) -> some View {
+        if !projects.isEmpty {
+            Section(title) {
+                ForEach(projects) { target in
+                    Button {
+                        creating = false
+                        choice.target = target.id
+                        choice.confirmed.removeAll()
+                    } label: {
+                        HStack {
+                            check(choice.target == target.id)
+                            if let name = names[target.familyID] {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(name)
+                                    Text("\(target.noteRows.last?.giorno ?? "Nessuna data") · \(target.totalProjectTimeString)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else { Text(target.projectName) }
+                            Spacer()
+                        }.frame(minHeight: 38).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
     }
 
     private var destinationList: some View {
         let options = self.options
+        let home = Set(original.projects.map(\.id))
         let names = Project.choiceNames(in: options)
         let name = choice.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let duplicate = options.contains { $0.projectName.localizedCaseInsensitiveCompare(name) == .orderedSame }
         return List {
-            Section("Nuovo progetto") {
-                HStack {
-                    check(choice.target == nil)
+            destinationSection("Progetti in Home", projects: options.filter { home.contains($0.id) }, names: names)
+            destinationSection("Solo in archivio", projects: options.filter { !home.contains($0.id) }, names: names)
+            Section {
+                Button {
+                    creating = true
+                    choice.target = nil
+                    choice.confirmed.removeAll()
+                } label: {
+                    HStack {
+                        check(creating)
+                        Text("Nuovo progetto")
+                        Spacer()
+                        Image(systemName: creating ? "chevron.down" : "chevron.right").font(.caption.bold())
+                    }.frame(minHeight: 38).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if creating {
                     TextField("Nome del progetto", text: $choice.name)
-                        .onChange(of: choice.name) { _, _ in choice.target = nil; choice.confirmed.removeAll() }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { choice.target = nil; choice.confirmed.removeAll() }
-                if choice.target == nil && duplicate {
-                    Text("Nome già in uso. Scegli il progetto qui sotto.").foregroundStyle(.orange).font(.footnote)
-                }
-            }
-            if !options.isEmpty {
-                Section("Oppure scegli un progetto esistente") {
-                    ForEach(options) { target in
-                        Button {
-                            choice.target = target.id
-                            choice.confirmed.removeAll()
-                        } label: {
-                            HStack {
-                                check(choice.target == target.id)
-                                if let name = names[target.familyID] {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(name)
-                                        Text("\(target.noteRows.last?.giorno ?? "Nessuna data") · \(target.totalProjectTimeString)")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                } else { Text(target.projectName) }
-                                Spacer()
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                        .onChange(of: choice.name) { _, _ in choice.confirmed.removeAll() }
+                    if duplicate {
+                        Text("Nome già in uso. Scegli il progetto qui sopra.").foregroundStyle(.orange).font(.footnote)
                     }
                 }
             }
         }
         .scrollDismissesKeyboard(.immediately)
         .safeAreaInset(edge: .bottom) {
-            let blocked = choice.target == nil && (name.isEmpty || duplicate)
+            let blocked = choice.target == nil && (!creating || name.isEmpty || duplicate)
             Button { now = Date(); step = 2 } label: {
                 Text("Anteprima").font(.headline).frame(maxWidth: .infinity, minHeight: 50)
                     .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
@@ -6496,7 +6991,6 @@ private struct MergeProjectsSheet: View {
                 .disabled(blocked).opacity(blocked ? 0.45 : 1)
         }
     }
-
     private func preview(_ review: MergeReview) -> some View {
         let target = review.destination.flatMap { Project.choiceNames(in: options)[$0.familyID] }
         return List {
@@ -6511,7 +7005,7 @@ private struct MergeProjectsSheet: View {
                     review.months.filter { group in group.lines.contains { $0.source.id == id } }.count > 1
                 }
                 ForEach(review.sources.filter { split.contains($0.id) }) { source in
-                    Label("\(source.displayName): righe di più mesi, separate nell’anteprima.", systemImage: "calendar")
+                    Label("\(source.archiveTitle(original.preferences.monthFormat)): righe di più mesi, separate nell’anteprima.", systemImage: "calendar")
                         .font(.footnote)
                 }
                 HStack {
@@ -6570,7 +7064,7 @@ private struct MergeProjectsSheet: View {
                 HStack {
                     check(line.selected)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(line.source.displayName).font(.caption).foregroundStyle(.secondary)
+                        Text(line.source.archiveTitle(original.preferences.monthFormat)).font(.caption).foregroundStyle(.secondary)
                         Text(line.row.giorno.isEmpty ? "Data mancante" : line.row.giorno).font(.subheadline.bold())
                         if !line.row.orari.isEmpty { Text(line.row.displayedTimes).font(.subheadline.monospacedDigit()) }
                         if !line.row.note.isEmpty { Text(line.row.note).font(.footnote) }
@@ -6624,10 +7118,128 @@ private struct MergeProjectsSheet: View {
 }
 
 // MARK: - Impostazioni
+private struct ClosedMonthsSheet: View {
+    @ObservedObject var manager: ProjectManager
+    let plan: ClosedMonthsPlan
+    @Environment(\.dismiss) private var dismiss
+    @State private var reviewed: Set<UUID> = []
+    @State private var saved: LibraryUndo?
+    @State private var confirm = false
+
+    private var count: Int { plan.selected(reviewed: reviewed).reduce(0) { $0 + $1.months.count } }
+
+    private func projectRow(_ entry: ClosedMonthsPlan.Entry, names: [UUID: String]) -> some View {
+        let project = entry.project
+        let label = plan.original.labels.first { $0.id == project.labelID }
+        let format = plan.original.preferences.monthFormat
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                LabelDot(label: label).accessibilityLabel(label?.title ?? "Senza etichetta")
+                Text(names[entry.id] ?? project.projectName).font(.body.weight(.medium))
+                Spacer(minLength: 4)
+                if entry.reason == nil {
+                    Text(project.totalProjectTimeString).font(.subheadline.monospacedDigit())
+                }
+            }
+            if let reason = entry.reason {
+                Text(reason).foregroundStyle(.secondary).font(.subheadline)
+            } else {
+                Text(entry.months.map { $0.formatted(format) }.joined(separator: " · "))
+                    .foregroundStyle(.secondary).font(.subheadline)
+                if !entry.existing.isEmpty {
+                    Text("Aggiunta alle note esistenti: " + entry.existing.map { $0.formatted(format) }.joined(separator: ", "))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if entry.needsReview {
+                    Label("Possibili ore doppie", systemImage: "exclamationmark.triangle")
+                        .font(.subheadline.bold()).foregroundStyle(.orange)
+                    ForEach(Array(entry.overlaps.enumerated()), id: \.offset) { _, notice in
+                        Text(notice).font(.footnote.monospacedDigit())
+                    }
+                    Button {
+                        if !reviewed.insert(entry.id).inserted { reviewed.remove(entry.id) }
+                    } label: {
+                        Label("Includi e conserva tutte le righe",
+                              systemImage: reviewed.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                            .font(.subheadline.weight(.medium)).frame(minHeight: 40)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityValue(reviewed.contains(entry.id) ? "Incluso" : "Escluso")
+                }
+            }
+        }.padding(.vertical, 3)
+    }
+
+    private var overview: some View {
+        let names = Project.choiceNames(in: plan.original.projects)
+        let selected = plan.selected(reviewed: reviewed).count
+        let button = count == 1 ? "Archivia 1 mensilità" : "Archivia \(count) mensilità"
+        let summary = selected == 1 ? "1 progetto" : "\(selected) progetti"
+        return List {
+            if plan.eligible.isEmpty {
+                Label("Nessun mese da archiviare", systemImage: "archivebox").font(.headline)
+            } else {
+                Section {
+                    ForEach(plan.eligible) { entry in projectRow(entry, names: names) }
+                } header: {
+                    Text("\(summary) · \(count) mensilità").font(.headline).foregroundStyle(.primary)
+                } footer: {
+                    Text("I progetti archiviati rimangono in Home con la nota vuota. Quelli con possibili doppioni sono esclusi salvo tua conferma.")
+                }
+            }
+            if !plan.unchanged.isEmpty {
+                Section("Restano invariati") {
+                    ForEach(plan.unchanged) { entry in projectRow(entry, names: names) }
+                }
+            }
+        }
+        .textCase(nil)
+        .safeAreaInset(edge: .bottom) {
+            if !plan.eligible.isEmpty {
+                Button { confirm = true } label: {
+                    Text(button).font(.headline).frame(maxWidth: .infinity, minHeight: 52)
+                        .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .disabled(count == 0).opacity(count == 0 ? 0.45 : 1)
+                .padding(.horizontal, 18).padding(.vertical, 10).background(.bar)
+            }
+        }
+        .alert("Archiviare \(count) mensilità?", isPresented: $confirm) {
+            Button("Annulla", role: .cancel) {}
+            Button("Archivia") {
+                if manager.archiveClosedMonths(plan, reviewed: reviewed) { saved = manager.lastBatch }
+            }
+        } message: {
+            Text("Le righe verranno trasferite in Mensilità passate. I progetti resteranno disponibili in Home.")
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let saved {
+                    SavedBatchView(manager: manager, receipt: saved,
+                                   summary: count == 1 ? "1 mensilità archiviata" : "\(count) mensilità archiviate",
+                                   close: { dismiss() }, undone: { dismiss() })
+                } else { overview }
+            }
+            .navigationTitle("Archivia mesi conclusi")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if saved == nil {
+                    ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
+                }
+            }
+        }
+        .storageErrors(manager)
+    }
+}
+
 struct SettingsSheetView: View {
     @ObservedObject var projectManager: ProjectManager
     @ObservedObject private var runtime = TimerRuntime.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var plan: ClosedMonthsPlan?
 
     private func setting(_ name: String, accessibility: String, enabled: Bool,
                          action: @escaping () -> Void) -> some View {
@@ -6665,16 +7277,36 @@ struct SettingsSheetView: View {
                         enabled: prefs.pastMonthsVisible) {
                     projectManager.setPreference(\.pastMonthsVisible, !prefs.pastMonthsVisible)
                 }
-                setting("Mostra mese e anno per esteso nei titoli", accessibility: "Titoli mensili per esteso",
-                        enabled: prefs.fullMonthTitles == true) {
-                    projectManager.setPreference(\.fullMonthTitles, prefs.fullMonthTitles != true)
+                setting("Raggruppa per progetto", accessibility: "Raggruppa per progetto",
+                        enabled: prefs.groupsPast) {
+                    projectManager.setPreference(\.groupPastByProject, !prefs.groupsPast)
                 }
                 setting("Riordina automaticamente le note passate", accessibility: "Ordine automatico",
                         enabled: prefs.sortsPast) {
                     projectManager.setPreference(\.automaticPastOrder, !prefs.sortsPast)
                 }
-                Text("Per etichetta e progetto, dal mese più recente. Trascinando una nota passata si passa all’ordine manuale.")
+                Text(prefs.groupsPast
+                     ? "Trascina un progetto per spostare il gruppo o un mese per riordinarlo al suo interno. Il primo spostamento attiva l’ordine manuale."
+                     : "Trascina una mensilità per attivare l’ordine manuale libero. L’ordine dei gruppi resta salvato a parte.")
                     .font(.footnote).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Formato delle mensilità").font(.headline)
+                    Picker("Formato delle mensilità", selection: Binding(
+                        get: { projectManager.preferences.monthFormat },
+                        set: { projectManager.setPreference(\.monthFormat, $0) }
+                    )) {
+                        ForEach(MonthTitleFormat.allCases, id: \.self) { format in
+                            Text(format.rawValue).tag(format)
+                        }
+                    }.pickerStyle(.segmented)
+                }.padding(.vertical, 8)
+                Button { plan = ClosedMonthsPlan(projectManager.library) } label: {
+                    HStack {
+                        Label("Archivia mesi conclusi", systemImage: "archivebox")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
+                    }.frame(minHeight: 40)
+                }
                 setting("Consenti di aprire e chiudere le etichette", accessibility: "Etichette richiudibili",
                         enabled: prefs.groupsCanCollapse) {
                     projectManager.setPreference(\.allowCollapsing, !prefs.groupsCanCollapse)
@@ -6699,6 +7331,7 @@ struct SettingsSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
             }
+            .sheet(item: $plan) { ClosedMonthsSheet(manager: projectManager, plan: $0) }
         }
         .storageErrors(projectManager)
     }
@@ -6818,6 +7451,7 @@ struct ProjectManagerView: View {
     @State private var showMerge = false
 
     @State private var editingProjects = false
+    @State private var archiveRefresh: [UUID?: UUID] = [:]
 
     // — Stati per l’export CSV/JSON —
     @State private var showExportOpts = false
@@ -6842,12 +7476,42 @@ struct ProjectManagerView: View {
 
     @ViewBuilder
     private func projectRows(_ group: [Project], backup: Bool) -> some View {
-        ForEach(group) { item in
-            ProjectRowView(project: item, isBackupRow: backup,
-                           projectManager: projectManager, editingProjects: editingProjects)
-        }
-        .onMove { indices, offset in
-            projectManager.moveProjects(group, backup: backup, indices: indices, offset: offset)
+        if backup && projectManager.preferences.groupsPast {
+            let outline = ArchiveOutline(group, expanded: projectManager.preferences.expandedPastFamilies ?? [],
+                                         searching: isSearching)
+            ForEach(outline.rows) { row in
+                Group {
+                    if let note = row.note {
+                        ProjectRowView(project: note, isBackupRow: true, projectManager: projectManager,
+                                       editingProjects: editingProjects, nested: row.nested)
+                    } else {
+                        ArchiveHeader(family: row.family, expanded: row.expanded, searching: isSearching,
+                                      manager: projectManager)
+                    }
+                }
+                .moveDisabled(!row.nested && outline.families.count < 2)
+            }
+            .onMove { indices, offset in
+                // List anticipa lo spostamento di una singola cella. In caso
+                // di rifiuto o di blocco con figli deve rileggere il gruppo,
+                // altrimenti mostra un ordine diverso da quello salvato.
+                let old = projectManager.library
+                projectManager.moveArchive(outline, indices: indices, offset: offset)
+                if projectManager.library == old || indices.contains(where: {
+                    outline.rows.indices.contains($0) && outline.rows[$0].note == nil
+                }) {
+                    archiveRefresh[group.first?.labelID] = UUID()
+                }
+            }
+            .id(archiveRefresh[group.first?.labelID])
+        } else {
+            ForEach(group) { item in
+                ProjectRowView(project: item, isBackupRow: backup,
+                               projectManager: projectManager, editingProjects: editingProjects)
+            }
+            .onMove { indices, offset in
+                projectManager.moveProjects(group, backup: backup, indices: indices, offset: offset)
+            }
         }
     }
 
@@ -8069,139 +8733,294 @@ extension MemoryPlan: Identifiable {
 
 // MARK: - Orario di oggi
 
-private struct DelayedPunchSheet: View {
+// Un solo riconoscitore decide fra tocco, pressione e scorrimento. Una
+// volta lasciato il margine del tocco non si registra più per sbaglio,
+// nemmeno tornando al centro o rilasciando in diagonale.
+struct PunchGesture: Equatable {
+    enum Action { case now, quick, memory }
+    static let threshold: CGFloat = 32
+    private(set) var moved = false
+    private(set) var vertical: CGFloat = 0
+
+    mutating func update(x: CGFloat, y: CGFloat) {
+        if hypot(x, y) > 8 { moved = true }
+        vertical = abs(y) > 8 && abs(y) > 1.25 * abs(x) ? y : 0
+    }
+
+    var direction: Action? { vertical == 0 ? nil : (vertical < 0 ? .quick : .memory) }
+    var ready: Bool { abs(vertical) >= Self.threshold }
+    var follow: CGFloat { min(1, max(-1, vertical / Self.threshold)) * 14 }
+
+    func finish(held: Bool = false, cancelled: Bool = false) -> Action? {
+        guard !cancelled else { return nil }
+        if moved { return ready ? direction : nil }
+        return held ? .quick : .now
+    }
+}
+
+// Il tracciamento resta nel sistema di coordinate della finestra anche
+// quando il cerchio sotto il dito si muove o si apre la tastiera.
+private struct PunchTouchArea: UIViewRepresentable {
+    let changed: (PunchGesture?) -> Void
+    let perform: (PunchGesture.Action) -> Void
+
+    final class Surface: UIView {
+        var changed: ((PunchGesture?) -> Void)?
+        var perform: ((PunchGesture.Action) -> Void)?
+        private var origin: CGPoint?
+        private var gesture = PunchGesture()
+        private var hold: Timer?
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            hypot(point.x - bounds.midX, point.y - bounds.midY) <= min(bounds.width, bounds.height) / 2
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard origin == nil, let touch = touches.first else { return }
+            origin = touch.location(in: window)
+            gesture = PunchGesture()
+            changed?(gesture)
+            let timer = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in
+                guard let self, self.origin != nil, !self.gesture.moved else { return }
+                self.end(held: true)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            hold = timer
+        }
+
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+            guard let origin, let point = touches.first?.location(in: window) else { return }
+            gesture.update(x: point.x - origin.x, y: point.y - origin.y)
+            if gesture.moved { hold?.invalidate() }
+            changed?(gesture)
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            touchesMoved(touches, with: event)
+            end()
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            end(cancelled: true)
+        }
+
+        func end(held: Bool = false, cancelled: Bool = false) {
+            guard origin != nil else { return }
+            origin = nil
+            hold?.invalidate()
+            hold = nil
+            changed?(nil)
+            if let action = gesture.finish(held: held, cancelled: cancelled) { perform?(action) }
+        }
+    }
+
+    func makeUIView(context: Context) -> Surface {
+        let surface = Surface()
+        surface.isExclusiveTouch = true
+        return surface
+    }
+
+    func updateUIView(_ uiView: Surface, context: Context) {
+        uiView.changed = changed
+        uiView.perform = perform
+        uiView.isUserInteractionEnabled = context.environment.isEnabled
+    }
+
+    static func dismantleUIView(_ uiView: Surface, coordinator: ()) {
+        uiView.changed = nil
+        uiView.end(cancelled: true)
+    }
+}
+
+private struct PunchButton: View {
+    let size: CGFloat
+    let namespace: Namespace.ID
+    let perform: (PunchGesture.Action) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var gesture: PunchGesture?
+
+    var body: some View {
+        let ready = gesture?.ready == true
+        let moving = gesture?.direction != nil
+        let pressed = gesture != nil
+        ZStack {
+            RoundedRectangle(cornerRadius: size / 2, style: .continuous).fill(.black)
+                .matchedGeometryEffect(id: "punch", in: namespace)
+            if let direction = gesture?.direction {
+                VStack(spacing: 5) {
+                    Image(systemName: direction == .quick ? "clock.arrow.circlepath" : "calendar")
+                        .font(size < 100 ? .title3 : .title)
+                    Text(direction == .quick ? "Orari rapidi" : "A memoria")
+                        .font(size < 100 ? .caption.bold() : .headline)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                }
+                .foregroundStyle(ready ? .yellow : .white)
+                .transition(.opacity)
+            } else {
+                Text("Pigia il tempo")
+                    .font(size < 100 ? .headline : .title2)
+                    .multilineTextAlignment(.center).foregroundStyle(.white)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: size, height: size)
+        .scaleEffect(x: reduceMotion || !pressed ? 1 : (ready || !moving ? 0.965 : 0.985),
+                     y: reduceMotion || !pressed ? 1 : (ready ? 1.06 : (moving ? 1.015 : 0.965)))
+        .offset(y: reduceMotion ? 0 : (gesture?.follow ?? 0))
+        .overlay {
+            PunchTouchArea(changed: { value in
+                if value == nil && !reduceMotion {
+                    withAnimation(.spring(duration: 0.3, bounce: 0.24)) { gesture = nil }
+                } else { gesture = value }
+            }, perform: perform)
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: ready) { _, isReady in isReady }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Pigia il tempo")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Tocca per registrare adesso. Scorri in alto per gli orari rapidi, in basso per A memoria.")
+        .accessibilityAction { perform(.now) }
+        .accessibilityAction(named: "Orari rapidi") { perform(.quick) }
+        .accessibilityAction(named: "A memoria") { perform(.memory) }
+    }
+}
+
+private struct QuickPunchPanel: View {
     @ObservedObject var manager: ProjectManager
     let request: DelayedPunch
-    @Environment(\.dismiss) private var dismiss
-    // Solo «Adesso» segue l'orologio. I tasti rapidi fissano l'istante
-    // mostrato, anche se la conferma arriva dopo il cambio del minuto.
-    @State private var picked: Date?
-    @State private var memory = false
-    @State private var registered = false
-    private let offsets = [0, 5, 15, 30]
+    let namespace: Namespace.ID
+    let close: () -> Void
+    let record: (Date) -> Void
+    @State private var manual = false
+    @GestureState private var pull: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private func selectedOffset(at now: Date) -> Int? {
-        guard let picked else { return 0 }
-        return offsets.first { minutes in
-            minutes > 0 && NoteDay.calendar.isDate(picked, equalTo: now.addingTimeInterval(-Double(minutes * 60)),
-                                                    toGranularity: .minute)
-        }
-    }
-
-    private func choice(_ minutes: Int, now: Date) -> some View {
+    private func option(_ minutes: Int, now: Date) -> some View {
         let time = now.addingTimeInterval(-Double(minutes * 60))
-        let title = minutes == 0 ? "Adesso" : "\(minutes) min fa"
-        let selected = selectedOffset(at: now) == minutes
-        let enabled = request.problem(at: time, now: now) == nil
-        return Button {
-            picked = minutes == 0 ? nil : time
-        } label: {
-            VStack(spacing: 4) {
-                Text(title).font(.subheadline)
-                Text(NoteDay.string(time, format: "HH:mm")).font(.title3.bold().monospacedDigit())
+        let clock = NoteDay.string(time, format: "HH:mm")
+        let enabled = manager.delayedProblem(request, at: time, now: now) == nil
+        return Button { record(time) } label: {
+            VStack(spacing: 7) {
+                Text("\(minutes) min fa")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.white)
+                HStack(spacing: 5) {
+                    Image(systemName: request.timer == nil ? "play.fill" : "stop.fill")
+                        .font(.footnote.weight(.heavy))
+                    Text(clock).font(.title3.bold().monospacedDigit())
+                }.foregroundStyle(.yellow)
             }
-            .frame(maxWidth: .infinity, minHeight: 65)
-            .foregroundStyle(selected ? .white : Color.primary)
-            .background(selected ? .black : Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 15))
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: 15).strokeBorder(.yellow, lineWidth: 2)
-                }
-            }
+            .lineLimit(1).minimumScaleFactor(0.72)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 82)
+            .background(Color(white: 0.15), in: RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .disabled(!enabled).opacity(enabled ? 1 : 0.4)
+        .accessibilityLabel("\(request.action) alle \(clock), \(minutes) minuti fa")
+        .accessibilityIdentifier("quick\(minutes)")
+        .disabled(!enabled).opacity(enabled ? 1 : 0.38)
     }
 
-    private func picker(at now: Date) -> some View {
-        let start = request.timer?.startedAt ?? request.day
-        let bounds = start...max(start, now)
-        let binding = Binding(get: { min(max(start, picked ?? now), bounds.upperBound) }, set: { value in
-            let minute = NoteDay.calendar.dateInterval(of: .minute, for: value)?.start ?? value
-            picked = max(start, minute)
-        })
-        return DatePicker("Scegli orario", selection: binding, in: bounds, displayedComponents: .hourAndMinute)
-            .datePickerStyle(.compact)
-            .environment(\.locale, Locale(identifier: "it_IT"))
-            .environment(\.calendar, NoteDay.calendar)
-            .padding(.horizontal, 15).padding(.vertical, 11)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
-            .overlay {
-                if selectedOffset(at: now) == nil {
-                    RoundedRectangle(cornerRadius: 15).strokeBorder(.yellow, lineWidth: 2)
-                }
+    private func panel(at now: Date) -> some View {
+        let message = manager.delayedProblem(request, at: now.addingTimeInterval(-300), now: now)
+        return VStack(spacing: 0) {
+            Button(action: close) {
+                Capsule().fill(.white.opacity(0.42)).frame(width: 38, height: 5)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Chiudi pannello")
+            .highPriorityGesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                .updating($pull) { event, state, _ in state = max(0, event.translation.height) }
+                .onEnded { event in if event.translation.height > 38 { close() } })
+            HStack(spacing: 9) {
+                ForEach([5, 15, 30], id: \.self) { option($0, now: now) }
+            }
+            if let message {
+                Text(message).font(.footnote).foregroundStyle(.white.opacity(0.83))
+                    .multilineTextAlignment(.center).padding(.top, 12)
+            }
+            Button { manual = true } label: {
+                Label("Altra ora", systemImage: "clock")
+                    .font(.headline).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 54).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).padding(.top, 5)
+        }
+        .padding(.horizontal, 15).padding(.bottom, 8)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
     var body: some View {
-        NavigationStack {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.28).ignoresSafeArea().onTapGesture(perform: close)
+                .accessibilityHidden(true)
             TimelineView(.everyMinute) { _ in
                 let now = Date()
-                let time = picked ?? now
-                let warning = manager.delayedProblem(request, at: time, now: now)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        HStack(spacing: 12) {
-                            Image(systemName: request.timer == nil ? "play.fill" : "stop.fill")
-                                .font(.headline).foregroundStyle(.yellow)
-                                .frame(width: 44, height: 44).background(.black, in: Circle())
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(request.project.name).font(.title3.bold()).lineLimit(2)
-                                if let timer = request.timer {
-                                    Text("Oggi · In corso dalle \(TimeSegment.clock(timer.segment.start))")
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                } else {
-                                    Text("Oggi · Nuovo intervallo").font(.subheadline).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                            ForEach(offsets, id: \.self) { choice($0, now: now) }
-                        }
-                        picker(at: now)
-                        if let warning {
-                            Text(warning).font(.footnote).foregroundStyle(.red)
-                        } else {
-                            let duration = request.duration(at: time, now: now)
-                            Text(request.timer == nil ? "Tempo recuperato: \(minutesString(duration))"
-                                : "Durata da registrare: \(minutesString(duration))")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(18)
-                }
-                .safeAreaInset(edge: .bottom) {
-                    Button {
-                        let stamp = Date()
-                        if manager.applyDelayed(request, at: picked ?? stamp, now: stamp) { dismiss() }
-                    } label: {
-                        Text("\(request.action) alle \(NoteDay.string(time, format: "HH:mm"))")
-                            .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
-                            .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
-                    }
-                    .disabled(warning != nil).opacity(warning == nil ? 1 : 0.5)
-                    .padding(.horizontal, 18).padding(.bottom, 12)
+                ViewThatFits(in: .vertical) {
+                    panel(at: now).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { panel(at: now) }
                 }
             }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("Pigia il tempo")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("A memoria") { memory = true }
-                }
+            .frame(maxWidth: 560)
+            .background {
+                UnevenRoundedRectangle(topLeadingRadius: 28, topTrailingRadius: 28)
+                    .fill(.black)
+                    .ignoresSafeArea(edges: .bottom)
+                    .matchedGeometryEffect(id: "punch", in: namespace)
             }
-            .sheet(isPresented: $memory, onDismiss: { if registered { dismiss() } }) {
-                MemorySheet(manager: manager, project: request.project, date: request.day,
-                            destination: .direct { registered = true })
-            }
-            .storageErrors(manager)
+            .offset(y: reduceMotion ? 0 : pull)
         }
-        .presentationDetents([.height(500), .large])
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape, close)
+        .sheet(isPresented: $manual) {
+            ManualPunchSheet(manager: manager, request: request, record: record)
+        }
+    }
+}
+
+private struct ManualPunchSheet: View {
+    @ObservedObject var manager: ProjectManager
+    let request: DelayedPunch
+    let record: (Date) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var picked: Date?
+
+    var body: some View {
+        TimelineView(.everyMinute) { _ in
+            let now = Date()
+            let chosen = request.wheelSelection(picked ?? now, now: now)
+            let warning = manager.delayedProblem(request, at: chosen, now: now)
+            VStack(spacing: 6) {
+                DatePicker("Scegli orario", selection: Binding(
+                    get: { chosen }, set: { picked = request.wheelSelection($0, now: Date()) }
+                ), in: request.wheelRange(now: now), displayedComponents: .hourAndMinute)
+                .labelsHidden()
+                .datePickerStyle(.wheel)
+                .environment(\.locale, Locale(identifier: "it_IT"))
+                .environment(\.calendar, NoteDay.calendar)
+                if let warning {
+                    Text(warning).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                }
+                Button {
+                    dismiss()
+                    record(chosen)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: request.timer == nil ? "play.fill" : "stop.fill")
+                        Text("\(request.action) alle \(NoteDay.string(chosen, format: "HH:mm"))")
+                    }
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 52)
+                    .foregroundStyle(.black).background(.yellow, in: RoundedRectangle(cornerRadius: 16))
+                }
+                .disabled(warning != nil).opacity(warning == nil ? 1 : 0.5)
+            }
+            .padding(.horizontal, 16).padding(.bottom, 10)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
+        .presentationDetents([.height(338)])
         .presentationDragIndicator(.visible)
+        .presentationBackground(Color(uiColor: .systemGroupedBackground))
     }
 }
 
@@ -8299,6 +9118,10 @@ struct ContentView: View {
     @State private var showMerge = false
     @State private var suggestion: MergeChoice?
     @State private var delayed: DelayedPunch?
+    @State private var directMemory: Project?
+    @State private var punchReceipt: LibraryUndo?
+    @Namespace private var punchNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showManager = false
     @State private var showNoSbatti = false
     @State private var showMedal = false
@@ -8377,6 +9200,7 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            .opacity(delayed == nil ? 1 : 0)
 
             if backup {
                 Button(action: projectManager.returnToCurrent) {
@@ -8384,22 +9208,11 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                         .frame(width: size, height: size)
                 }
+            } else if delayed == nil {
+                PunchButton(size: size, namespace: punchNamespace, perform: punch)
+                    .disabled(projectManager.currentProject == nil)
             } else {
-                Button(action: { if delayed == nil { projectManager.tapTimer() } }) {
-                    Text("Pigia il tempo")
-                        .font(size < 100 ? .headline : .title2)
-                        .multilineTextAlignment(.center)
-                        .foregroundColor(.white)
-                        .frame(width: size, height: size)
-                        .background(.black, in: Circle())
-                }
-                .contentShape(Circle())
-                .highPriorityGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                    choosePunchTime()
-                })
-                .accessibilityAction(named: "Scegli orario", choosePunchTime)
-                .accessibilityHint("Tieni premuto per scegliere un orario di oggi.")
-                .disabled(projectManager.currentProject == nil)
+                Color.clear.frame(width: size, height: size)
             }
 
             Button(action: {
@@ -8418,14 +9231,70 @@ struct ContentView: View {
             .accessibilityLabel(showHomeSearch ? "Chiudi filtro" : "Filtra progetti")
             .disabled(projectManager.currentProject == nil)
             .frame(maxWidth: .infinity)
+            .opacity(delayed == nil ? 1 : 0)
         }
         .foregroundColor(.black)
         .frame(height: size)
     }
 
-    private func choosePunchTime() {
-        isHomeSearchFocused = false
-        delayed = projectManager.delayedPunch()
+    private var punchAnimation: Animation? {
+        reduceMotion ? nil : .spring(duration: 0.31, bounce: 0.12)
+    }
+
+    private func punch(_ action: PunchGesture.Action) {
+        guard delayed == nil, !projectManager.isBackup, let project = projectManager.currentProject,
+              directMemory == nil, !isEditingNote, story == nil else { return }
+        punchReceipt = nil
+        switch action {
+        case .now:
+            projectManager.tapTimer()
+        case .quick:
+            isHomeSearchFocused = false
+            let request = projectManager.delayedPunch()
+            withAnimation(punchAnimation) { delayed = request }
+        case .memory:
+            isHomeSearchFocused = false
+            directMemory = project
+        }
+    }
+
+    private func closeQuick() {
+        withAnimation(punchAnimation) { delayed = nil }
+    }
+
+    private func recordQuick(_ request: DelayedPunch, time: Date) {
+        guard delayed != nil else { return }
+        closeQuick()
+        if projectManager.applyDelayed(request, at: time), let receipt = projectManager.lastBatch {
+            punchReceipt = receipt
+            UIAccessibility.post(notification: .announcement, argument: receipt.title)
+        }
+    }
+
+    @ViewBuilder private var lastPunch: some View {
+        if let receipt = punchReceipt,
+           projectManager.lastBatch?.id == receipt.id, projectManager.library == receipt.after,
+           projectManager.currentID == receipt.previousSelection, !isEditingNote, story == nil {
+            HStack(spacing: 8) {
+                Text(receipt.title).font(.subheadline.monospacedDigit()).foregroundStyle(.white)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                Spacer(minLength: 0)
+                Button("Annulla") {
+                    if projectManager.undoBatch(receipt) { punchReceipt = nil }
+                }.font(.subheadline.bold()).foregroundStyle(.yellow).frame(minHeight: 44)
+                Button { punchReceipt = nil } label: {
+                    Image(systemName: "xmark").font(.footnote.bold()).foregroundStyle(.white)
+                        .frame(width: 40, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("Nascondi")
+            }
+            .padding(.leading, 14)
+            .background(.black, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 12).padding(.bottom, 6)
+            .task(id: receipt.id) {
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                if receipt.id == punchReceipt?.id { punchReceipt = nil }
+            }
+        }
     }
 
     private func openStory() {
@@ -8546,6 +9415,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                         .clipped()
                         .padding(.horizontal, compact || isEditingNote ? 6 : 20)
+                        .overlay(alignment: .bottom) { lastPunch }
                 } else {
                     NoNotesPromptView(onOk: { showManager = true }, onNonCHoSbatti: { showNoSbatti = true })
                         .frame(maxHeight: .infinity)
@@ -8559,11 +9429,21 @@ struct ContentView: View {
                 if story == nil && !isEditingNote && !typingInLandscape {
                     timerRow(size: size, backup: backup)
                     lowerRow(size: size, list: list, width: geo.size.width)
+                        .opacity(delayed == nil ? 1 : 0)
                 }
             }
             .padding(.vertical, compact ? 4 : 12)
             .frame(width: max(0, geo.size.width), height: max(0, geo.size.height))
             .background(Color(hex: "#54c0ff").ignoresSafeArea())
+            .allowsHitTesting(delayed == nil)
+            .accessibilityHidden(delayed != nil)
+            .overlay {
+                if let delayed {
+                    QuickPunchPanel(manager: projectManager, request: delayed, namespace: punchNamespace,
+                                    close: closeQuick, record: { recordQuick(delayed, time: $0) })
+                        .transition(.opacity)
+                }
+            }
             .overlay {
                 if showMedal {
                     PopupView(message: "Congratulazioni! Hai guadagnato la medaglia “Sbattimenti zero eh”")
@@ -8601,8 +9481,12 @@ struct ContentView: View {
             }
         }
         .onChange(of: projectManager.timeRevision) { refreshStory() }
-        .sheet(item: $delayed) { request in
-            DelayedPunchSheet(manager: projectManager, request: request)
+        .sheet(item: $directMemory) { project in
+            MemorySheet(manager: projectManager, project: project, date: Date(), destination: .direct {})
+        }
+        .onChange(of: projectManager.currentID) { punchReceipt = nil; delayed = nil }
+        .onChange(of: projectManager.timeRevision) {
+            if let receipt = punchReceipt, projectManager.library != receipt.after { punchReceipt = nil }
         }
         .sheet(isPresented: $showManager) {
             ProjectManagerView(projectManager: projectManager)
